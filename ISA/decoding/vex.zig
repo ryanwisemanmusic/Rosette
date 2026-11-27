@@ -78,10 +78,11 @@ fn decodeVexModRm(
     rm_code: u3,
     addr: u64,
     is_reg_form: bool,
+    memory: DecodedInsn,
 } {
     if (pos.* >= bytes.len) return null;
-    const modrm = bytes[pos.*];
-    pos.* += 1;
+    const modrm_pos = pos.*;
+    const modrm = bytes[modrm_pos];
 
     const mod: u2 = @truncate(modrm >> 6);
     const reg_code: u3 = @truncate(modrm >> 3);
@@ -90,44 +91,35 @@ fn decodeVexModRm(
     const dst_xmm: u8 = (if (vex.r) @as(u8, 8) else @as(u8, 0)) | reg_code;
     const src_xmm: u8 = (if (vex.b) @as(u8, 8) else @as(u8, 0)) | rm_code;
 
-    var addr: u64 = undefined;
     const is_reg_form = (mod == 3);
+    const has_sib = !is_reg_form and rm_code == 4;
+    const sib_pos = modrm_pos + 1;
+    if (has_sib and sib_pos >= bytes.len) return null;
 
-    if (!is_reg_form) {
-        const has_sib = (rm_code == 4) or (mod == 0 and rm_code == 5);
-        if (has_sib) {
-            if (pos.* >= bytes.len) return null;
-            _ = bytes[pos.*];
-            pos.* += 1;
-        }
+    // Validate the complete address encoding before using the shared ModR/M
+    // reader. It owns base/index/RIP-relative decoding; this guard preserves
+    // the VEX parser's truncated-input behavior instead of reading past the
+    // supplied instruction bytes.
+    const disp_size: usize = if (is_reg_form) 0 else switch (mod) {
+        0 => if (rm_code == 5 or (has_sib and (bytes[sib_pos] & 7) == 5)) 4 else 0,
+        1 => 1,
+        2 => 4,
+        else => unreachable,
+    };
+    const encoded_len: usize = 1 + @as(usize, @intFromBool(has_sib)) + disp_size;
+    if (modrm_pos + encoded_len > bytes.len) return null;
 
-        const disp_size: u4 = switch (mod) {
-            0 => if (rm_code == 5 or has_sib) @as(u4, 4) else 0,
-            1 => 1,
-            2 => 4,
-            else => unreachable,
-        };
-        if (pos.* + disp_size > bytes.len) return null;
-        if (disp_size == 1) {
-            const disp: i8 = @bitCast(bytes[pos.*]);
-            addr = @as(u64, @bitCast(@as(i64, disp)));
-            pos.* += 1;
-        } else if (disp_size == 4) {
-            const disp: i32 = std.mem.readInt(i32, bytes[pos.*..][0..4], .little);
-            addr = @as(u64, @bitCast(@as(i64, disp)));
-            pos.* += 4;
-        } else {
-            addr = 0;
-        }
-    }
+    var memory = DecodedInsn{};
+    const rm = readModRM(&memory, bytes, pos, vex.r, vex.x, vex.b, .bits64);
 
     return .{
         .dst_xmm = dst_xmm,
         .src_xmm = src_xmm,
         .mod = mod,
         .rm_code = rm_code,
-        .addr = addr,
+        .addr = rm.addr,
         .is_reg_form = is_reg_form,
+        .memory = memory,
     };
 }
 
@@ -223,6 +215,23 @@ fn decodeEvexModRm(
 }
 
 pub fn decodeVexInstruction(bytes: []const u8) ?DecodedInsn {
+    const decoded = decodeVexInstructionImpl(bytes) orelse return null;
+
+    // The compact SIMD constructors preserve the displacement in `addr`,
+    // but some predate DecodedInsn's base/index/RIP-relative fields. Recover
+    // those fields once for all constructor-based VEX forms. Without this,
+    // `vfmadd231ss xmm0,xmm4,[rcx+0xC4]` becomes a read from absolute 0xC4
+    // and can fault during PE startup.
+    if (bytes.len == 0 or (bytes[0] != 0xC4 and bytes[0] != 0xC5)) return decoded;
+    const vex = decodeVexPrefix(bytes) orelse return decoded;
+    const opcode_pos = vex.len;
+    if (opcode_pos >= bytes.len) return decoded;
+    var modrm_pos = opcode_pos + 1;
+    const modrm = decodeVexModRm(bytes, &modrm_pos, vex) orelse return decoded;
+    return withMemoryOperand(decoded, modrm.memory);
+}
+
+fn decodeVexInstructionImpl(bytes: []const u8) ?DecodedInsn {
     // Check for EVEX prefix (0x62) before VEX (0xC5/0xC4). This is a real
     // decoder path, not a metadata-only placeholder: the Windows Xenia PE
     // contains AVX-512 instructions in its optimized memory/shader helpers.
@@ -1047,6 +1056,18 @@ fn decodeVexReturn(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anytype) ?Dec
         .vfmadd132pd,
         .vfmsub132ps,
         .vfmsub132pd,
+        .vfnmadd132ps,
+        .vfnmadd132pd,
+        .vfnmsub132ps,
+        .vfnmsub132pd,
+        .vfmadd132ss,
+        .vfmadd132sd,
+        .vfmsub132ss,
+        .vfmsub132sd,
+        .vfnmadd132ss,
+        .vfnmadd132sd,
+        .vfnmsub132ss,
+        .vfnmsub132sd,
         .vfmaddsub213ps,
         .vfmaddsub213pd,
         .vfmsubadd213ps,
@@ -1055,6 +1076,18 @@ fn decodeVexReturn(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anytype) ?Dec
         .vfmadd213pd,
         .vfmsub213ps,
         .vfmsub213pd,
+        .vfnmadd213ps,
+        .vfnmadd213pd,
+        .vfnmsub213ps,
+        .vfnmsub213pd,
+        .vfmadd213ss,
+        .vfmadd213sd,
+        .vfmsub213ss,
+        .vfmsub213sd,
+        .vfnmadd213ss,
+        .vfnmadd213sd,
+        .vfnmsub213ss,
+        .vfnmsub213sd,
         .vfmaddsub231ps,
         .vfmaddsub231pd,
         .vfmsubadd231ps,
@@ -1063,6 +1096,18 @@ fn decodeVexReturn(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anytype) ?Dec
         .vfmadd231pd,
         .vfmsub231ps,
         .vfmsub231pd,
+        .vfnmadd231ps,
+        .vfnmadd231pd,
+        .vfnmsub231ps,
+        .vfnmsub231pd,
+        .vfmadd231ss,
+        .vfmadd231sd,
+        .vfmsub231ss,
+        .vfmsub231sd,
+        .vfnmadd231ss,
+        .vfnmadd231sd,
+        .vfnmsub231ss,
+        .vfnmsub231sd,
         => true,
         else => false,
     };
@@ -1198,11 +1243,22 @@ fn decodeVexExtractElementReturn(
 /// destination for a load or the vector data source for a store. The memory
 /// operand is always ModR/M.r/m; register forms are #UD.
 fn decodeVexVectorMaskMove(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anytype) ?DecodedInsn {
-    if (vex.m != 2 or !vex.has_66_prefix or vex.w or modrm.is_reg_form) return null;
+    const expected_w = switch (op_enum) {
+        .vpmaskmovq_load, .vpmaskmovq_store => true,
+        .vmaskmovps_load,
+        .vmaskmovps_store,
+        .vmaskmovpd_load,
+        .vmaskmovpd_store,
+        .vpmaskmovd_load,
+        .vpmaskmovd_store,
+        => false,
+        else => return null,
+    };
+    if (vex.m != 2 or !vex.has_66_prefix or vex.w != expected_w or modrm.is_reg_form) return null;
     return switch (op_enum) {
-        .vmaskmovps_load, .vmaskmovpd_load => .{
+        .vmaskmovps_load, .vmaskmovpd_load, .vpmaskmovd_load, .vpmaskmovq_load => .{
             .op = op_enum,
-            .size = .bits64,
+            .size = if (op_enum == .vmaskmovpd_load or op_enum == .vpmaskmovq_load) .bits64 else .bits32,
             .len = @intCast(pos),
             .xmm_dst = modrm.dst_xmm,
             .xmm_src = vex.vvvv,
@@ -1210,9 +1266,9 @@ fn decodeVexVectorMaskMove(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anyty
             .addr = modrm.addr,
             .vector_256 = vex.l,
         },
-        .vmaskmovps_store, .vmaskmovpd_store => .{
+        .vmaskmovps_store, .vmaskmovpd_store, .vpmaskmovd_store, .vpmaskmovq_store => .{
             .op = op_enum,
-            .size = .bits64,
+            .size = if (op_enum == .vmaskmovpd_store or op_enum == .vpmaskmovq_store) .bits64 else .bits32,
             .len = @intCast(pos),
             .xmm_src = modrm.dst_xmm,
             .xmm_src2 = vex.vvvv,
@@ -1435,18 +1491,33 @@ fn decodeVex3Nds(bytes: []const u8, start_pos: usize, vex: VexPrefix, op: Op, wi
 /// hot-path tables, so keep this small form-specific constructor beside the
 /// other production helpers.
 fn decodeVex3MaskMove(bytes: []const u8, start_pos: usize, vex: VexPrefix, op: Op) ?DecodedInsn {
-    if (start_pos + 4 > bytes.len or vex.m != 2 or !vex.has_66_prefix or vex.w) return null;
+    const expected_w = switch (op) {
+        .vpmaskmovq_load, .vpmaskmovq_store => true,
+        .vmaskmovps_load,
+        .vmaskmovps_store,
+        .vmaskmovpd_load,
+        .vmaskmovpd_store,
+        .vpmaskmovd_load,
+        .vpmaskmovd_store,
+        => false,
+        else => return null,
+    };
+    if (start_pos + 4 > bytes.len or vex.m != 2 or !vex.has_66_prefix or vex.w != expected_w) return null;
     var decoded = DecodedInsn{ .op = op, .vector_256 = vex.l, .is_reg_form = false };
+    decoded.size = switch (op) {
+        .vmaskmovpd_load, .vmaskmovpd_store, .vpmaskmovq_load, .vpmaskmovq_store => .bits64,
+        else => .bits32,
+    };
     var pos = start_pos + 4;
     const rm = readModRM(&decoded, bytes, &pos, vex.r, vex.x, vex.b, .bits64);
     if (decoded.is_reg_form) return null;
     decoded.addr = rm.addr;
     switch (op) {
-        .vmaskmovps_load, .vmaskmovpd_load => {
+        .vmaskmovps_load, .vmaskmovpd_load, .vpmaskmovd_load, .vpmaskmovq_load => {
             decoded.xmm_dst = @intFromEnum(rm.reg);
             decoded.xmm_src = vex.vvvv;
         },
-        .vmaskmovps_store, .vmaskmovpd_store => {
+        .vmaskmovps_store, .vmaskmovpd_store, .vpmaskmovd_store, .vpmaskmovq_store => {
             decoded.xmm_src = @intFromEnum(rm.reg);
             decoded.xmm_src2 = vex.vvvv;
         },
@@ -1889,9 +1960,23 @@ fn decodeVexGprInstruction(
             // ANDN's mandatory F2 byte is the opcode itself (0F 38 F2), not
             // the legacy F2 prefix carried by the VEX.pp field.
             0xF2 => if (!vex.has_f2_prefix and !vex.has_66_prefix and !vex.has_f3_prefix) .andn else return null,
+            0xF3 => if (!vex.has_f2_prefix and !vex.has_66_prefix and !vex.has_f3_prefix and !vex.r) blk: {
+                if (modrm_pos >= bytes.len) return null;
+                const group = (bytes[modrm_pos] >> 3) & 7;
+                break :blk switch (group) {
+                    1 => .blsr,
+                    2 => .blsmsk,
+                    3 => .blsi,
+                    else => return null,
+                };
+            } else return null,
             0xF5 => if (!vex.has_f2_prefix and !vex.has_f3_prefix and !vex.has_66_prefix) .bzhi else return null,
             0xF6 => if (vex.has_f2_prefix and !vex.has_66_prefix and !vex.has_f3_prefix) .mulx else return null,
-            0xF7 => if (vex.has_66_prefix)
+            // BEXTR is the no-mandatory-prefix BMI1 form. The 66/F2/F3
+            // variants of the same opcode select SHLX/SHRX/SARX instead.
+            0xF7 => if (!vex.has_66_prefix and !vex.has_f2_prefix and !vex.has_f3_prefix)
+                .bextr
+            else if (vex.has_66_prefix)
                 .shlx
             else if (vex.has_f2_prefix)
                 .shrx
@@ -1911,7 +1996,6 @@ fn decodeVexGprInstruction(
     // RORX is the only member whose VEX.vvvv field is reserved. A decoded
     // value of zero means the encoded field was 1111b.
     if (op == .rorx and vex.vvvv != 0) return null;
-    if (op != .rorx and vex.vvvv == 0xF) return null;
     if (modrm_pos >= bytes.len) return null;
 
     const size: OperandSize = if (vex.w) .bits64 else .bits32;
@@ -1922,7 +2006,7 @@ fn decodeVexGprInstruction(
     };
     var pos = modrm_pos;
     const rm = readModRM(&decoded, bytes, &pos, vex.r, vex.x, vex.b, size);
-    decoded.dst_reg = rm.reg;
+    decoded.dst_reg = if (op == .blsi or op == .blsmsk or op == .blsr) @enumFromInt(vex.vvvv) else rm.reg;
 
     if (decoded.is_reg_form) {
         decoded.src_reg = addressing.rmRegister(rm.addr);
@@ -1931,12 +2015,13 @@ fn decodeVexGprInstruction(
     }
 
     switch (op) {
-        .andn, .bzhi, .shlx, .shrx, .sarx => {
+        .andn, .bextr, .bzhi, .shlx, .shrx, .sarx => {
             decoded.src_reg2 = @enumFromInt(vex.vvvv);
         },
         .mulx => {
             decoded.dst_reg2 = @enumFromInt(vex.vvvv);
         },
+        .blsi, .blsmsk, .blsr => {},
         .rorx => {
             if (pos >= bytes.len) return null;
             decoded.uses_imm = true;
@@ -1972,6 +2057,10 @@ fn decodeVexMap38(vex: VexPrefix, pos: usize, opcode: u8, modrm: anytype) ?Decod
             };
         },
         0x0C => decodeVexPackedBinaryReturn(vex, pos, .vpermilps, modrm),
+        // VPTEST (including its 256-bit VPTEST form) uses two vector inputs
+        // and a reserved VEX.vvvv field, so it shares the explicit operand
+        // constructor used by VTESTPS/VTESTPD rather than the NDS helper.
+        0x17 => decodeVexVectorTestReturn(vex, pos, .vptest, modrm),
         0x08...0x0A => {
             // VPSIGNB/W/D (VEX.0F38 08/09/0A)
             return switch (opcode) {
@@ -2020,6 +2109,8 @@ fn decodeVexMap38(vex: VexPrefix, pos: usize, opcode: u8, modrm: anytype) ?Decod
         0x2D => decodeVexVectorMaskMove(vex, pos, .vmaskmovpd_load, modrm),
         0x2E => decodeVexVectorMaskMove(vex, pos, .vmaskmovps_store, modrm),
         0x2F => decodeVexVectorMaskMove(vex, pos, .vmaskmovpd_store, modrm),
+        0x8C => decodeVexVectorMaskMove(vex, pos, if (vex.w) .vpmaskmovq_load else .vpmaskmovd_load, modrm),
+        0x8E => decodeVexVectorMaskMove(vex, pos, if (vex.w) .vpmaskmovq_store else .vpmaskmovd_store, modrm),
         0x2B => decodeVexPackedBinaryReturn(vex, pos, .vpackusdw, modrm),
         0x30 => decodeVexUnaryReturn(vex, pos, .vpmovzxbw, modrm),
         0x31 => decodeVexUnaryReturn(vex, pos, .vpmovzxbd, modrm),
@@ -2047,6 +2138,7 @@ fn decodeVexMap38(vex: VexPrefix, pos: usize, opcode: u8, modrm: anytype) ?Decod
         0x4C => decodeVexReturn(vex, pos, .vpblendvb, modrm),
         0x4D => decodeVexReturn(vex, pos, .vpblendw, modrm), // VEX.0F3A 0E fallback
         0x50 => decodeVexDotProductReturn(vex, pos, modrm),
+        0x78 => decodeVexBroadcastReturn(vex, pos, .vpbroadcastb, modrm, .bits8, false),
         0x18 => decodeVexFloatBroadcastReturn(vex, pos, .vbroadcastss, modrm, .bits32, false),
         // VBROADCASTSD is the W0 AVX2 form (the element width is selected by
         // the opcode, not by VEX.W). Its only architectural destination is a
@@ -2065,17 +2157,45 @@ fn decodeVexMap38(vex: VexPrefix, pos: usize, opcode: u8, modrm: anytype) ?Decod
         0x96 => decodeVexReturn(vex, pos, if (vex.w) .vfmaddsub132pd else .vfmaddsub132ps, modrm),
         0x97 => decodeVexReturn(vex, pos, if (vex.w) .vfmsubadd132pd else .vfmsubadd132ps, modrm),
         0x98 => decodeVexReturn(vex, pos, if (vex.w) .vfmadd132pd else .vfmadd132ps, modrm),
+        0x99 => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfmadd132sd else .vfmadd132ss, modrm),
         0x9A => decodeVexReturn(vex, pos, if (vex.w) .vfmsub132pd else .vfmsub132ps, modrm),
+        0x9B => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfmsub132sd else .vfmsub132ss, modrm),
+        0x9C => decodeVexReturn(vex, pos, if (vex.w) .vfnmadd132pd else .vfnmadd132ps, modrm),
+        0x9D => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfnmadd132sd else .vfnmadd132ss, modrm),
+        0x9E => decodeVexReturn(vex, pos, if (vex.w) .vfnmsub132pd else .vfnmsub132ps, modrm),
+        0x9F => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfnmsub132sd else .vfnmsub132ss, modrm),
         0xA6 => decodeVexReturn(vex, pos, if (vex.w) .vfmaddsub213pd else .vfmaddsub213ps, modrm),
         0xA7 => decodeVexReturn(vex, pos, if (vex.w) .vfmsubadd213pd else .vfmsubadd213ps, modrm),
         0xA8 => decodeVexReturn(vex, pos, if (vex.w) .vfmadd213pd else .vfmadd213ps, modrm),
+        0xA9 => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfmadd213sd else .vfmadd213ss, modrm),
         0xAA => decodeVexReturn(vex, pos, if (vex.w) .vfmsub213pd else .vfmsub213ps, modrm),
+        0xAB => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfmsub213sd else .vfmsub213ss, modrm),
+        0xAC => decodeVexReturn(vex, pos, if (vex.w) .vfnmadd213pd else .vfnmadd213ps, modrm),
+        0xAD => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfnmadd213sd else .vfnmadd213ss, modrm),
+        0xAE => decodeVexReturn(vex, pos, if (vex.w) .vfnmsub213pd else .vfnmsub213ps, modrm),
+        0xAF => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfnmsub213sd else .vfnmsub213ss, modrm),
         0xB6 => decodeVexReturn(vex, pos, if (vex.w) .vfmaddsub231pd else .vfmaddsub231ps, modrm),
         0xB7 => decodeVexReturn(vex, pos, if (vex.w) .vfmsubadd231pd else .vfmsubadd231ps, modrm),
         0xB8 => decodeVexReturn(vex, pos, if (vex.w) .vfmadd231pd else .vfmadd231ps, modrm),
+        0xB9 => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfmadd231sd else .vfmadd231ss, modrm),
         0xBA => decodeVexReturn(vex, pos, if (vex.w) .vfmsub231pd else .vfmsub231ps, modrm),
+        0xBB => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfmsub231sd else .vfmsub231ss, modrm),
+        0xBC => decodeVexReturn(vex, pos, if (vex.w) .vfnmadd231pd else .vfnmadd231ps, modrm),
+        0xBD => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfnmadd231sd else .vfnmadd231ss, modrm),
+        0xBE => decodeVexReturn(vex, pos, if (vex.w) .vfnmsub231pd else .vfnmsub231ps, modrm),
+        0xBF => decodeVexFmaScalarReturn(vex, pos, if (vex.w) .vfnmsub231sd else .vfnmsub231ss, modrm),
         else => null,
     };
+}
+
+fn decodeVexFmaScalarReturn(vex: VexPrefix, pos: usize, op: Op, modrm: anytype) ?DecodedInsn {
+    if (!vex.has_66_prefix or vex.has_f2_prefix or vex.has_f3_prefix) return null;
+    var decoded = decodeVexReturn(vex, pos, op, modrm) orelse return null;
+    // These scalar FMA encodings are LIG and always operate on the low
+    // element; the architectural executor separately preserves XMM upper
+    // elements from VEX.vvvv and clears the YMM upper half.
+    decoded.vector_256 = false;
+    return decoded;
 }
 
 /// Decode VEX opcode map 0x3A (VEX.0F3A).
@@ -2086,6 +2206,12 @@ fn decodeVexMap3A(vex: VexPrefix, pos: usize, opcode: u8, modrm: anytype, imm: u
     // by the caller). The immediate controls operation selection, element
     // insertion/sign extension, or broadcast behavior.
     return switch (opcode) {
+        // VPERMQ ymm1, ymm2/m256, imm8 is VEX.256.66.0F3A.W1 00 /r ib.
+        // VEX.vvvv is reserved and therefore decodes as zero (raw 1111b).
+        0x00 => if (vex.has_66_prefix and vex.w and vex.l and vex.vvvv == 0)
+            decodeVexUnaryImmReturn(vex, pos, .vpermq, modrm, imm)
+        else
+            null,
         0x04 => if (vex.has_66_prefix and !vex.w and vex.vvvv == 0)
             decodeVexUnaryImmReturn(vex, pos, .vpermilps, modrm, imm)
         else
@@ -2122,6 +2248,7 @@ fn decodeVexMap3A(vex: VexPrefix, pos: usize, opcode: u8, modrm: anytype, imm: u
         0x19 => decodeVexLane128(vex, pos, .vextractf128, modrm, imm), // VEXTRACTF128
         0x1A => decodeVexReturnImm(vex, pos, .vbroadcastf128, modrm, imm), // VBROADCASTF128
         0x1B => decodeVexReturnImm(vex, pos, .vbroadcasti128, modrm, imm), // VBROADCASTI128
+        0x1D => decodeVexConvertPsToPh(vex, pos, modrm, imm), // VCVTPS2PH
         0x20 => decodeVexInsertElementReturn(vex, pos, .vpinsrb_xmm_xmm_reg32, modrm, imm, .bits8), // VPINSRB
         0x21 => decodeVexInsertPsReturn(vex, pos, modrm, imm), // VEX.0F3A 21 = VINSERTPS
         0x38 => decodeVexLane128(vex, pos, .vinserti128, modrm, imm), // VINSERTI128
@@ -2134,6 +2261,26 @@ fn decodeVexMap3A(vex: VexPrefix, pos: usize, opcode: u8, modrm: anytype, imm: u
         0x4B => decodeVexReturnImm(vex, pos, .valignq, modrm, imm), // VALIGNQ
         0x63 => decodeVexStringCompare(vex, pos, modrm, imm), // VPCMPISTRI
         else => null,
+    };
+}
+
+/// VCVTPS2PH reverses the usual VEX operand roles: ModR/M.r/m is the
+/// destination (an XMM register or 64/128-bit memory), ModR/M.reg is the
+/// packed-f32 source, and vvvv is reserved. Keep that shape explicit so the
+/// executor cannot accidentally treat the output as a source operand.
+fn decodeVexConvertPsToPh(vex: VexPrefix, pos: usize, modrm: anytype, imm: u8) ?DecodedInsn {
+    if (!vex.has_66_prefix or vex.w or vex.vvvv != 0) return null;
+    return .{
+        .op = .vcvtps2ph,
+        .size = .bits64,
+        .len = @intCast(pos),
+        .xmm_dst = modrm.src_xmm,
+        .xmm_src = modrm.dst_xmm,
+        .is_reg_form = modrm.is_reg_form,
+        .addr = modrm.addr,
+        .vector_256 = vex.l,
+        .uses_imm = true,
+        .imm = imm,
     };
 }
 
@@ -3387,6 +3534,19 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         ) orelse .{};
     }
 
+    // VHADDPS/VHSUBPS use F2 and VHADDPD/VHSUBPD use 66. The production C4
+    // table omitted these SSE3-derived VEX forms even though the shared VEX
+    // decoder knows their operand shape.
+    if (opcode_map == 1 and (opcode == 0x7C or opcode == 0x7D) and
+        (prefix == 1 or prefix == 3))
+    {
+        const op: Op = if (opcode == 0x7C)
+            (if (prefix == 0x03) .vhaddps else .vhaddpd)
+        else
+            (if (prefix == 0x03) .vhsubps else .vhsubpd);
+        return decodeVex3Nds(bytes, start_pos, vex, op, false) orelse .{};
+    }
+
     // AVX/AVX2 vector forms that have their own architectural operand order
     // or were previously absent from this production C4 path. Keeping these
     // before the older fallback tables ensures the instruction reaches a real
@@ -3436,6 +3596,13 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
     if (opcode_map == 1 and !rex_w and opcode == 0xE6 and (prefix == 1 or prefix == 2) and vex.vvvv == 0) {
         return decodeVex3Unary(bytes, start_pos, vex, if (prefix == 2) .vcvtdq2pd else .vcvttpd2dq, false) orelse .{};
     }
+    if (opcode_map == 2 and prefix == 1 and (opcode == 0x8C or opcode == 0x8E)) {
+        const op: Op = if (opcode == 0x8C)
+            (if (vex.w) .vpmaskmovq_load else .vpmaskmovd_load)
+        else
+            (if (vex.w) .vpmaskmovq_store else .vpmaskmovd_store);
+        return decodeVex3MaskMove(bytes, start_pos, vex, op) orelse .{};
+    }
     if (opcode_map == 2 and prefix == 1 and !rex_w) {
         switch (opcode) {
             0x18 => if (vex.vvvv == 0) return decodeVex3Broadcast(bytes, start_pos, vex, .vbroadcastss, .bits32) orelse .{},
@@ -3472,6 +3639,7 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
             0x37 => return decodeVex3Nds(bytes, start_pos, vex, .vpcmpgtq, false) orelse .{},
             0x42 => return decodeVex3Nds(bytes, start_pos, vex, .vpsadbw, false) orelse .{},
             0x58 => if (vex.vvvv == 0) return decodeVex3Broadcast(bytes, start_pos, vex, .vpbroadcastd, .bits32) orelse .{},
+            0x78 => if (vex.vvvv == 0) return decodeVex3Broadcast(bytes, start_pos, vex, .vpbroadcastb, .bits8) orelse .{},
             0x5A => if (vex.vvvv == 0 and vector_256) return decodeVex3Broadcast(bytes, start_pos, vex, .vbroadcasti128, .bits64) orelse .{},
             0x79 => if (vex.vvvv == 0) return decodeVex3Broadcast(bytes, start_pos, vex, .vpbroadcastw, .bits16) orelse .{},
             0xF5 => return decodeVex3Nds(bytes, start_pos, vex, .vpmaddwd, false) orelse .{},
@@ -3488,6 +3656,36 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
     if (opcode_map == 2 and prefix == 1 and !rex_w and vex.vvvv == 0 and opcode == 0x59) {
         return decodeVex3Broadcast(bytes, start_pos, vex, .vpbroadcastq, .bits64) orelse .{};
     }
+
+    // The production C4 decoder has hand-specialized hot forms above, while
+    // the shared decoder owns the complete 0F38 map (including FMA3). Use it
+    // as the authoritative fallback for valid map-2 forms the fast table
+    // does not specialize, then restore this decoder's absolute length.
+    if (opcode_map == 2) {
+        var decoded = decodeVexInstruction(bytes[start_pos..]) orelse return .{};
+        if (decoded.op == .invalid) return .{};
+        decoded.len += @intCast(start_pos);
+        return decoded;
+    }
+
+    // VPERMQ ymm1, ymm2/m256, imm8: AVX2's W1, 256-bit immediate form.
+    // The VEX.vvvv field is reserved and must decode as zero (raw 1111b).
+    if (opcode_map == 3 and opcode == 0x00 and prefix == 1 and rex_w and
+        vector_256 and vex.vvvv == 0)
+    {
+        return decodeVex3Unary(bytes, start_pos, vex, .vpermq, true) orelse .{};
+    }
+
+    // VCVTPS2PH stores its output through ModRM.r/m and reads its input from
+    // ModRM.reg, so it uses the shared decoder's explicit reversed-operand
+    // constructor rather than the production path's usual NDS helpers.
+    if (opcode_map == 3 and prefix == 1 and !rex_w and opcode == 0x1D) {
+        var decoded = decodeVexInstruction(bytes[start_pos..]) orelse return .{};
+        if (decoded.op != .vcvtps2ph) return .{};
+        decoded.len += @intCast(start_pos);
+        return decoded;
+    }
+
     if (opcode_map == 3 and prefix == 1 and !rex_w) {
         switch (opcode) {
             0x0F => return decodeVex3Nds(bytes, start_pos, vex, .vpalignr, true) orelse .{},

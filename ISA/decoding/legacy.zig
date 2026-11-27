@@ -604,6 +604,12 @@ test "shared legacy path decodes VEX BMI GPR operands" {
     try std.testing.expectEqual(RegId.r15b_r15w_r15d_r15, bzhi.src_reg);
     try std.testing.expectEqual(RegId.r14b_r14w_r14d_r14, bzhi.src_reg2);
 
+    const blsi = decodeLegacyInstruction(&[_]u8{ 0xC4, 0xE2, 0x78, 0xF3, 0xDF }, .long64);
+    try std.testing.expectEqual(Op.blsi, blsi.op);
+    try std.testing.expectEqual(RegId.al_ax_eax_rax, blsi.dst_reg);
+    try std.testing.expectEqual(RegId.bh_di_edi_rdi, blsi.src_reg);
+    try std.testing.expectEqual(OperandSize.bits32, blsi.size);
+
     const mulx = decodeLegacyInstruction(&[_]u8{ 0xC4, 0xE2, 0xEB, 0xF6, 0xF6 }, .long64);
     try std.testing.expectEqual(Op.mulx, mulx.op);
     try std.testing.expectEqual(RegId.dh_si_esi_rsi, mulx.dst_reg);

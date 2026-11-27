@@ -116,6 +116,119 @@ test "three-byte VEX decodes the reported VPMAXSD instruction" {
     try std.testing.expectEqual(types.Op.vpmaxsd, dispatched.op);
 }
 
+test "shared VEX fallback preserves memory base, SIB, and RIP-relative operands" {
+    const base_bytes = [_]u8{ 0xC4, 0x62, 0x21, 0xB9, 0x81, 0xC4, 0x00, 0x00, 0x00 };
+    const base = vex.decodeVex3(&base_bytes, 0);
+    try std.testing.expectEqual(types.Op.vfmadd231ss, base.op);
+    try std.testing.expect(!base.is_reg_form);
+    try std.testing.expectEqual(@as(u64, 0xC4), base.addr);
+    try std.testing.expect(base.sib_has_base);
+    try std.testing.expectEqual(types.RegId.cl_cx_ecx_rcx, base.sib_base_reg);
+    try std.testing.expect(!base.sib_has_index);
+    try std.testing.expect(!base.rip_relative);
+
+    // The same shared parser must retain both SIB registers and scale.
+    const sib_bytes = [_]u8{ 0xC4, 0xE2, 0x21, 0xB9, 0x84, 0x8B, 0xC4, 0x00, 0x00, 0x00 };
+    const sib = vex.decodeVex3(&sib_bytes, 0);
+    try std.testing.expectEqual(types.Op.vfmadd231ss, sib.op);
+    try std.testing.expect(sib.sib_has_base);
+    try std.testing.expectEqual(types.RegId.bl_bx_ebx_rbx, sib.sib_base_reg);
+    try std.testing.expect(sib.sib_has_index);
+    try std.testing.expectEqual(types.RegId.cl_cx_ecx_rcx, sib.sib_index_reg);
+    try std.testing.expectEqual(@as(u2, 2), sib.sib_scale);
+
+    // ModRM 00/101 is RIP-relative (without a SIB byte), not an absolute
+    // displacement and not a four-byte pseudo-SIB as the old helper treated it.
+    const rip_bytes = [_]u8{ 0xC4, 0xE2, 0x21, 0xB9, 0x05, 0x34, 0x12, 0x00, 0x00 };
+    const rip = vex.decodeVex3(&rip_bytes, 0);
+    try std.testing.expectEqual(types.Op.vfmadd231ss, rip.op);
+    try std.testing.expect(rip.rip_relative);
+    try std.testing.expect(!rip.sib_has_base);
+    try std.testing.expect(!rip.sib_has_index);
+    try std.testing.expectEqual(@as(u64, 0x1234), rip.addr);
+}
+
+test "VEX VCVTPS2PH decodes reversed destination and source operands" {
+    // The invalid-instruction boundary observed during Xbox PE startup:
+    // vcvtps2ph xmm0, xmm6, 3. The instruction stores packed half results
+    // through ModR/M.r/m and reads packed singles from ModR/M.reg.
+    const register_bytes = [_]u8{ 0xC4, 0xE3, 0x79, 0x1D, 0xF0, 0x03 };
+    const register = vex.decodeVex3(&register_bytes, 0);
+    try std.testing.expectEqual(types.Op.vcvtps2ph, register.op);
+    try std.testing.expectEqual(@as(u8, 0), register.xmm_dst); // ModR/M.r/m destination
+    try std.testing.expectEqual(@as(u8, 6), register.xmm_src); // ModR/M.reg source
+    try std.testing.expect(register.is_reg_form);
+    try std.testing.expect(register.uses_imm);
+    try std.testing.expectEqual(@as(u64, 3), register.imm);
+    try std.testing.expect(!register.vector_256);
+    try std.testing.expectEqual(@as(u8, 6), register.len);
+
+    // VEX.256 reads eight f32 lanes from YMM and writes 128 output bits.
+    const ymm_bytes = [_]u8{ 0xC4, 0xE3, 0x7D, 0x1D, 0xF0, 0x04 };
+    const ymm = vex.decodeVex3(&ymm_bytes, 0);
+    try std.testing.expectEqual(types.Op.vcvtps2ph, ymm.op);
+    try std.testing.expect(ymm.vector_256);
+    try std.testing.expectEqual(@as(u8, 0), ymm.xmm_dst);
+    try std.testing.expectEqual(@as(u8, 6), ymm.xmm_src);
+}
+
+test "VEX VCVTPS2PH retains a memory destination address" {
+    // vcvtps2ph qword ptr [rcx+0x20], xmm6, 3
+    const bytes = [_]u8{ 0xC4, 0xE3, 0x79, 0x1D, 0x71, 0x20, 0x03 };
+    const decoded = vex.decodeVex3(&bytes, 0);
+    try std.testing.expectEqual(types.Op.vcvtps2ph, decoded.op);
+    try std.testing.expect(!decoded.is_reg_form);
+    try std.testing.expectEqual(@as(u64, 0x20), decoded.addr);
+    try std.testing.expect(decoded.sib_has_base);
+    try std.testing.expectEqual(types.RegId.cl_cx_ecx_rcx, decoded.sib_base_reg);
+    try std.testing.expectEqual(@as(u8, 6), decoded.xmm_src);
+    try std.testing.expectEqual(@as(u8, 7), decoded.len);
+}
+
+test "VEX variable dword shifts retain both source operands" {
+    // VPSLLVD xmm0, xmm9, xmm0: ModR/M.reg is the destination, vvvv is the
+    // first source, and ModR/M.r/m is the per-lane count vector.
+    const bytes = [_]u8{ 0xC4, 0xE2, 0x31, 0x47, 0xC0 };
+    const decoded = vex.decodeVex3(&bytes, 0);
+    try std.testing.expectEqual(types.Op.vpsllvd, decoded.op);
+    try std.testing.expectEqual(@as(u8, 0), decoded.xmm_dst);
+    try std.testing.expectEqual(@as(u8, 9), decoded.xmm_src);
+    try std.testing.expectEqual(@as(u8, 0), decoded.xmm_src2);
+    try std.testing.expect(decoded.is_reg_form);
+}
+
+test "production VEX decoder accepts VPTEST with reserved vvvv and both widths" {
+    const xmm_bytes = [_]u8{ 0xC4, 0xE2, 0x79, 0x17, 0xC9 };
+    const xmm = legacy.decodeLegacyInstruction(&xmm_bytes, .long64);
+    try std.testing.expectEqual(types.Op.vptest, xmm.op);
+    try std.testing.expectEqual(@as(u8, 1), xmm.xmm_src);
+    try std.testing.expectEqual(@as(u8, 1), xmm.xmm_src2);
+    try std.testing.expect(xmm.is_reg_form);
+    try std.testing.expect(!xmm.vector_256);
+
+    const ymm_bytes = [_]u8{ 0xC4, 0xE2, 0x7D, 0x17, 0xC1 };
+    const ymm = legacy.decodeLegacyInstruction(&ymm_bytes, .long64);
+    try std.testing.expectEqual(types.Op.vptest, ymm.op);
+    try std.testing.expect(ymm.vector_256);
+
+    // VEX.vvvv is reserved for VPTEST and must be encoded as all ones.
+    const bad_reserved = [_]u8{ 0xC4, 0xE2, 0x71, 0x17, 0xC9 };
+    try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&bad_reserved, .long64).op);
+}
+
+test "production VEX decoder accepts BMI1 BEXTR and separates it from BMI2 shifts" {
+    // BEXTR r11, r11, rsi: no mandatory VEX.pp prefix, W=1, and the
+    // control operand is carried by VEX.vvvv.
+    const bytes = [_]u8{ 0xC4, 0x42, 0xC8, 0xF7, 0xDB };
+    const decoded = legacy.decodeLegacyInstruction(&bytes, .long64);
+    try std.testing.expectEqual(types.Op.bextr, decoded.op);
+    try std.testing.expectEqual(types.OperandSize.bits64, decoded.size);
+    try std.testing.expectEqual(types.RegId.r11b_r11w_r11d_r11, decoded.dst_reg);
+    try std.testing.expectEqual(types.RegId.r11b_r11w_r11d_r11, decoded.src_reg);
+    try std.testing.expectEqual(types.RegId.dh_si_esi_rsi, decoded.src_reg2);
+    try std.testing.expectEqual(@as(u8, 5), decoded.len);
+}
+
 test "three-byte VEX decodes long-form VMOVQ XMM loads" {
     // Xenia emits this high-register form while preparing Vulkan state:
     // vmovq xmm8, qword ptr [r12+4]. The encoding has VEX.L=1, but VMOVQ
@@ -631,6 +744,10 @@ test "VEX.W selects the operand width wherever x86 says it does" {
         .{ .bytes = &.{ 0xC4, 0xE3, 0xFB, 0xF0, 0xC3, 0x03 }, .op = .rorx, .size = .bits64 }, // rorx rax, rbx, 3
         .{ .bytes = &.{ 0xC4, 0xE2, 0xF0, 0xF5, 0xC3 }, .op = .bzhi, .size = .bits64 }, // bzhi rax, rbx, rcx
         .{ .bytes = &.{ 0xC4, 0xE2, 0xE3, 0xF6, 0xC1 }, .op = .mulx, .size = .bits64 }, // mulx rax, rbx, rcx
+        .{ .bytes = &.{ 0xC4, 0xE2, 0x78, 0xF3, 0xDF }, .op = .blsi, .size = .bits32 }, // blsi eax, edi
+        .{ .bytes = &.{ 0xC4, 0xE2, 0xF8, 0xF3, 0xDF }, .op = .blsi, .size = .bits64 }, // blsi rax, rdi
+        .{ .bytes = &.{ 0xC4, 0xE2, 0x78, 0xF3, 0xCF }, .op = .blsmsk, .size = .bits32 }, // blsmsk eax, edi
+        .{ .bytes = &.{ 0xC4, 0xE2, 0x78, 0xF3, 0xC7 }, .op = .blsr, .size = .bits32 }, // blsr eax, edi
     };
     for (cases) |case| {
         const decoded = legacy.decodeLegacyInstruction(case.bytes, .long64);
@@ -645,6 +762,47 @@ test "VEX.W selects the operand width wherever x86 says it does" {
     try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&.{ 0xC4, 0xE3, 0xF1, 0x23, 0xCB, 0x01 }, .long64).op);
     try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&.{ 0xC4, 0xE3, 0x71, 0x2A, 0xC8, 0x01 }, .long64).op);
     try std.testing.expectEqual(types.Op.vpinsrw, legacy.decodeLegacyInstruction(&.{ 0xC5, 0xF1, 0xC4, 0xC8, 0x03 }, .long64).op);
+}
+
+test "AVX2 VPERMQ immediate decodes only its 256-bit W1 form" {
+    const bytes = [_]u8{ 0xC4, 0xE3, 0xFD, 0x00, 0xC0, 0x50 };
+    const decoded = legacy.decodeLegacyInstruction(&bytes, .long64);
+    try std.testing.expectEqual(types.Op.vpermq, decoded.op);
+    try std.testing.expect(decoded.vector_256);
+    try std.testing.expect(decoded.uses_imm);
+    try std.testing.expectEqual(@as(u8, 0x50), decoded.imm);
+    try std.testing.expectEqual(@as(u8, 0), decoded.xmm_dst);
+    try std.testing.expectEqual(@as(u8, 0), decoded.xmm_src);
+    const production = vex.decodeVex3(&bytes, 0);
+    try std.testing.expectEqual(types.Op.vpermq, production.op);
+    try std.testing.expectEqual(@as(u8, 0x50), @as(u8, @truncate(production.imm)));
+    try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&.{ 0xC4, 0xE3, 0x79, 0x00, 0xC0, 0x50 }, .long64).op);
+    try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&.{ 0xC4, 0xE3, 0x85, 0x00, 0xC0, 0x50 }, .long64).op);
+}
+
+test "AVX2 VPBROADCASTB decodes the VEX.128 and VEX.256 forms" {
+    const xmm_bytes = [_]u8{ 0xC4, 0xE2, 0x79, 0x78, 0xC1 };
+    const ymm_bytes = [_]u8{ 0xC4, 0xE2, 0x7D, 0x78, 0xC1 };
+
+    const xmm = legacy.decodeLegacyInstruction(&xmm_bytes, .long64);
+    try std.testing.expectEqual(types.Op.vpbroadcastb, xmm.op);
+    try std.testing.expectEqual(types.Size.bits8, xmm.size);
+    try std.testing.expectEqual(@as(u8, 0), xmm.xmm_dst);
+    try std.testing.expectEqual(@as(u8, 1), xmm.xmm_src);
+    try std.testing.expect(!xmm.vector_256);
+
+    const ymm = vex.decodeVex3(&ymm_bytes, 0);
+    try std.testing.expectEqual(types.Op.vpbroadcastb, ymm.op);
+    try std.testing.expectEqual(types.Size.bits8, ymm.size);
+    try std.testing.expect(ymm.vector_256);
+    try std.testing.expectEqual(@as(u8, 0), ymm.xmm_dst);
+    try std.testing.expectEqual(@as(u8, 1), ymm.xmm_src);
+
+    const memory_bytes = [_]u8{ 0xC4, 0xE2, 0x79, 0x78, 0x05, 0, 0, 0, 0 };
+    const memory = legacy.decodeLegacyInstruction(&memory_bytes, .long64);
+    try std.testing.expectEqual(types.Op.vpbroadcastb, memory.op);
+    try std.testing.expect(!memory.is_reg_form);
+    try std.testing.expectEqual(@as(u8, memory_bytes.len), memory.len);
 }
 
 /// Whether an operation's tag names a byte register operand (`_reg8`).

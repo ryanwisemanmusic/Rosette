@@ -795,6 +795,42 @@ pub const Op = enum(u16) {
     vfmsub213pd,
     vfmsub231ps,
     vfmsub231pd,
+    vfnmadd132ps,
+    vfnmadd132pd,
+    vfnmadd213ps,
+    vfnmadd213pd,
+    vfnmadd231ps,
+    vfnmadd231pd,
+    vfnmsub132ps,
+    vfnmsub132pd,
+    vfnmsub213ps,
+    vfnmsub213pd,
+    vfnmsub231ps,
+    vfnmsub231pd,
+    vfmadd132ss,
+    vfmadd132sd,
+    vfmsub132ss,
+    vfmsub132sd,
+    vfnmadd132ss,
+    vfnmadd132sd,
+    vfnmsub132ss,
+    vfnmsub132sd,
+    vfmadd213ss,
+    vfmadd213sd,
+    vfmsub213ss,
+    vfmsub213sd,
+    vfnmadd213ss,
+    vfnmadd213sd,
+    vfnmsub213ss,
+    vfnmsub213sd,
+    vfmadd231ss,
+    vfmadd231sd,
+    vfmsub231ss,
+    vfmsub231sd,
+    vfnmadd231ss,
+    vfnmadd231sd,
+    vfnmsub231ss,
+    vfnmsub231sd,
     // VEX.0F38 FMA ADDSUB/VFMSUBADD
     vfmaddsub132ps,
     vfmaddsub132pd,
@@ -1031,12 +1067,16 @@ pub const Op = enum(u16) {
     // inserted so trace records and decode-cache entries retain their
     // established numeric identities.
     andn,
+    bextr,
     bzhi,
     mulx,
     rorx,
     shlx,
     shrx,
     sarx,
+    blsi,
+    blsmsk,
+    blsr,
     // VEX bit-test and dot-product operations used by optimized Xenia code.
     vtestps,
     vtestpd,
@@ -1174,6 +1214,18 @@ pub const Op = enum(u16) {
     // form, which writes all of the destination's low 32 bits.
     imul_reg16_reg16,
     imul_reg16_mem16,
+    // AVX2 VPERMQ immediate form. Appended to keep existing operation
+    // identities stable for decode caches and trace records.
+    vpermq,
+    // AVX2 byte broadcast. Keep new operations appended so persisted decode
+    // cache and trace identities for earlier operations stay stable.
+    vpbroadcastb,
+    // AVX/AVX2 masked vector memory forms. Load/store forms are separate
+    // because their ModR/M and VEX.vvvv operands have different roles.
+    vpmaskmovd_load,
+    vpmaskmovd_store,
+    vpmaskmovq_load,
+    vpmaskmovq_store,
 };
 
 fn canonicalMnemonic(op: Op, buffer: *[32]u8) ?[]const u8 {
