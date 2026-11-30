@@ -1,0 +1,10 @@
+name = "graphics-dxil-vulkan"
+version = "0.1.0-local"
+kind = "d3d12-dxil-shader-translation"
+role = "runtime-backend"
+architectures = ["aarch64-macos", "x86_64-macos"]
+language = "cxx"
+verification = "verify.sh"
+
+# Translates desktop DXIL shader containers to SPIR-V for Rosette's existing
+# Vulkan/MoltenVK path. It does not implement D3D12 COM devices or Xbox D3D12.X.
