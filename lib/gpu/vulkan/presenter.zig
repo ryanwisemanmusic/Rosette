@@ -242,7 +242,9 @@ const DeviceEntries = struct {
     queue_present: abi.PfnQueuePresentKHR = undefined,
     create_command_pool: abi.PfnCreateCommandPool = undefined,
     destroy_command_pool: abi.PfnDestroyCommandPool = undefined,
+    reset_command_pool: abi.PfnResetCommandPool = undefined,
     allocate_command_buffers: abi.PfnAllocateCommandBuffers = undefined,
+    free_command_buffers: abi.PfnFreeCommandBuffers = undefined,
     begin_command_buffer: abi.PfnBeginCommandBuffer = undefined,
     end_command_buffer: abi.PfnEndCommandBuffer = undefined,
     reset_command_buffer: abi.PfnResetCommandBuffer = undefined,
@@ -252,6 +254,7 @@ const DeviceEntries = struct {
     destroy_fence: abi.PfnDestroyFence = undefined,
     wait_for_fences: abi.PfnWaitForFences = undefined,
     reset_fences: abi.PfnResetFences = undefined,
+    get_fence_status: abi.PfnGetFenceStatus = undefined,
     queue_submit: abi.PfnQueueSubmit = undefined,
     queue_wait_idle: abi.PfnQueueWaitIdle = undefined,
     cmd_pipeline_barrier: abi.PfnCmdPipelineBarrier = undefined,
@@ -352,6 +355,9 @@ pub const Presenter = struct {
     resolver: SymbolResolver = .{},
     instance_entries: ?InstanceEntries = null,
     device_entries: DeviceEntries = .{},
+    /// Shared with borrowed queue clients. Vulkan queue calls require
+    /// external synchronization even when each client has its own state lock.
+    external_queue_mutex: std.atomic.Mutex = .unlocked,
 
     metal_layer: usize = 0,
     instance: abi.Instance = null,
@@ -421,6 +427,67 @@ pub const Presenter = struct {
     pub fn extentContractFailed(self: *const Presenter) bool {
         const rejection = self.report.rejection orelse return false;
         return rejection == error.SurfaceExtentMismatch;
+    }
+
+    /// Borrow the real device and resource functions only after the native
+    /// surface, queue, per-frame objects, and swapchain are all live. D3D12
+    /// host adapters may use this context, but must keep all returned handles
+    /// on the host side and stop using them before `shutdown`.
+    pub fn resourceContext(self: *const Presenter) ?abi.ResourceContext {
+        if (self.stage != .ready or self.physical_device == null or self.device == null or
+            self.graphics_queue == null)
+        {
+            return null;
+        }
+        return .{
+            .physical_device = self.physical_device,
+            .device = self.device,
+            .graphics_queue = self.graphics_queue,
+            .graphics_queue_family = self.queues.graphics_family,
+            .memory_properties = self.memory_properties,
+            .dispatch = .{
+                .create_buffer = self.device_entries.create_buffer,
+                .destroy_buffer = self.device_entries.destroy_buffer,
+                .get_buffer_memory_requirements = self.device_entries.get_buffer_memory_requirements,
+                .create_image = self.device_entries.create_image,
+                .destroy_image = self.device_entries.destroy_image,
+                .get_image_memory_requirements = self.device_entries.get_image_memory_requirements,
+                .allocate_memory = self.device_entries.allocate_memory,
+                .free_memory = self.device_entries.free_memory,
+                .bind_buffer_memory = self.device_entries.bind_buffer_memory,
+                .bind_image_memory = self.device_entries.bind_image_memory,
+            },
+        };
+    }
+
+    /// Borrow the real command pool and queue functions only after the
+    /// presenter's Vulkan device is ready. Resource and command contexts have
+    /// separate dispatch tables so a backend that only allocates resources
+    /// does not have to claim command execution support.
+    pub fn commandContext(self: *const Presenter) ?abi.CommandContext {
+        if (self.stage != .ready or self.device == null or self.graphics_queue == null) return null;
+        return .{
+            .device = self.device,
+            .queue = self.graphics_queue,
+            .queue_family = self.queues.graphics_family,
+            .queue_mutex = @constCast(&self.external_queue_mutex),
+            .dispatch = .{
+                .create_command_pool = self.device_entries.create_command_pool,
+                .destroy_command_pool = self.device_entries.destroy_command_pool,
+                .reset_command_pool = self.device_entries.reset_command_pool,
+                .allocate_command_buffers = self.device_entries.allocate_command_buffers,
+                .free_command_buffers = self.device_entries.free_command_buffers,
+                .begin_command_buffer = self.device_entries.begin_command_buffer,
+                .end_command_buffer = self.device_entries.end_command_buffer,
+                .reset_command_buffer = self.device_entries.reset_command_buffer,
+                .create_fence = self.device_entries.create_fence,
+                .destroy_fence = self.device_entries.destroy_fence,
+                .get_fence_status = self.device_entries.get_fence_status,
+                .queue_submit = self.device_entries.queue_submit,
+                .queue_wait_idle = self.device_entries.queue_wait_idle,
+                .cmd_pipeline_barrier = self.device_entries.cmd_pipeline_barrier,
+            },
+        };
     }
 
     fn instanceProc(self: *Presenter, comptime T: type, name: [*:0]const u8) ?T {
@@ -728,7 +795,9 @@ pub const Presenter = struct {
         e.queue_present = self.deviceProc(abi.PfnQueuePresentKHR, "vkQueuePresentKHR") orelse return self.missingDeviceEntry();
         e.create_command_pool = self.deviceProc(abi.PfnCreateCommandPool, "vkCreateCommandPool") orelse return self.missingDeviceEntry();
         e.destroy_command_pool = self.deviceProc(abi.PfnDestroyCommandPool, "vkDestroyCommandPool") orelse return self.missingDeviceEntry();
+        e.reset_command_pool = self.deviceProc(abi.PfnResetCommandPool, "vkResetCommandPool") orelse return self.missingDeviceEntry();
         e.allocate_command_buffers = self.deviceProc(abi.PfnAllocateCommandBuffers, "vkAllocateCommandBuffers") orelse return self.missingDeviceEntry();
+        e.free_command_buffers = self.deviceProc(abi.PfnFreeCommandBuffers, "vkFreeCommandBuffers") orelse return self.missingDeviceEntry();
         e.begin_command_buffer = self.deviceProc(abi.PfnBeginCommandBuffer, "vkBeginCommandBuffer") orelse return self.missingDeviceEntry();
         e.end_command_buffer = self.deviceProc(abi.PfnEndCommandBuffer, "vkEndCommandBuffer") orelse return self.missingDeviceEntry();
         e.reset_command_buffer = self.deviceProc(abi.PfnResetCommandBuffer, "vkResetCommandBuffer") orelse return self.missingDeviceEntry();
@@ -738,6 +807,7 @@ pub const Presenter = struct {
         e.destroy_fence = self.deviceProc(abi.PfnDestroyFence, "vkDestroyFence") orelse return self.missingDeviceEntry();
         e.wait_for_fences = self.deviceProc(abi.PfnWaitForFences, "vkWaitForFences") orelse return self.missingDeviceEntry();
         e.reset_fences = self.deviceProc(abi.PfnResetFences, "vkResetFences") orelse return self.missingDeviceEntry();
+        e.get_fence_status = self.deviceProc(abi.PfnGetFenceStatus, "vkGetFenceStatus") orelse return self.missingDeviceEntry();
         e.queue_submit = self.deviceProc(abi.PfnQueueSubmit, "vkQueueSubmit") orelse return self.missingDeviceEntry();
         e.queue_wait_idle = self.deviceProc(abi.PfnQueueWaitIdle, "vkQueueWaitIdle") orelse return self.missingDeviceEntry();
         e.cmd_pipeline_barrier = self.deviceProc(abi.PfnCmdPipelineBarrier, "vkCmdPipelineBarrier") orelse return self.missingDeviceEntry();
@@ -1060,7 +1130,9 @@ pub const Presenter = struct {
             self.fail(.surface_not_presentable, abi.SUCCESS);
             return false;
         }
+        self.lockQueue();
         _ = self.device_entries.device_wait_idle(self.device);
+        self.unlockQueue();
         self.ledger.noteNativeDriverCall();
         if (!self.recreateFrameSync()) return false;
         // Sized and formatted for the previous swapchain; a rebuild may change
@@ -1199,7 +1271,10 @@ pub const Presenter = struct {
                 .wait_semaphores = &wait_semaphores,
                 .wait_dst_stage_mask = &wait_stages,
             }};
-            if (entries.queue_submit(self.graphics_queue, 1, &drain, context.in_flight_fence) == abi.SUCCESS) {
+            self.lockQueue();
+            const drain_result = entries.queue_submit(self.graphics_queue, 1, &drain, context.in_flight_fence);
+            self.unlockQueue();
+            if (drain_result == abi.SUCCESS) {
                 context.submitted = true;
             } else {
                 self.ring.note(.out_of_date);
@@ -1220,7 +1295,9 @@ pub const Presenter = struct {
             .signal_semaphore_count = 1,
             .signal_semaphores = &signal_semaphores,
         }};
+        self.lockQueue();
         const submit_result = entries.queue_submit(self.graphics_queue, 1, &submit_info, context.in_flight_fence);
+        self.unlockQueue();
         self.ledger.noteNativeSubmission();
         report.submit_result = submit_result;
         if (submit_result != abi.SUCCESS) {
@@ -1244,7 +1321,9 @@ pub const Presenter = struct {
             .swapchains = &swapchains,
             .image_indices = &indices,
         };
+        self.lockQueue();
         const present_result = entries.queue_present(self.present_queue, &present_info);
+        self.unlockQueue();
         self.ledger.noteNativePresentRequest();
         report.present_result = present_result;
         report.present_outcome = selection.classifyPresent(present_result);
@@ -1732,7 +1811,9 @@ pub const Presenter = struct {
     pub fn shutdown(self: *Presenter) void {
         const entries = &self.device_entries;
         if (self.device != null and self.stage != .device_lost) {
+            self.lockQueue();
             _ = entries.device_wait_idle(self.device);
+            self.unlockQueue();
             self.destroyStaging();
             self.destroyStagingImage();
             for (&self.frames) |*context| {
@@ -1784,6 +1865,14 @@ pub const Presenter = struct {
         self.stage = stage;
         self.report.stage = stage;
         self.report.last_result = result;
+    }
+
+    fn lockQueue(self: *Presenter) void {
+        while (!self.external_queue_mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
+    fn unlockQueue(self: *Presenter) void {
+        self.external_queue_mutex.unlock();
     }
 
     // -- what the rest of the runtime is allowed to believe ------------------
@@ -1857,6 +1946,18 @@ test "an unstarted presenter claims nothing and says why" {
     try std.testing.expectEqual(forwarding.Stage.logical_device, contract.firstNonNativePixelStage().?);
     try std.testing.expect(!presenter.boundary().presentation_native);
     try std.testing.expectEqualStrings(Stage.unstarted.label(), presenter.blockingReason());
+    try std.testing.expect(presenter.resourceContext() == null);
+}
+
+test "a partial device state cannot lend a resource context" {
+    var presenter = Presenter{};
+    var placeholder: u8 = 0;
+    presenter.stage = .ready;
+    presenter.physical_device = &placeholder;
+    presenter.device = &placeholder;
+    // The graphics queue is absent. A ready label alone is not authority to
+    // hand resource calls to a D3D12 adapter.
+    try std.testing.expect(presenter.resourceContext() == null);
 }
 
 // The point of the rewrite: with a native chain the contract reports guest

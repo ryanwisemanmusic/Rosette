@@ -196,6 +196,10 @@ pub fn choosePreTransform(capabilities: abi.SurfaceCapabilitiesKHR) u32 {
 pub const QueueSelection = struct {
     graphics_family: u32,
     present_family: u32,
+    /// Native capabilities of the selected graphics family. The Windows
+    /// D3D12 adapter uses these to reject guest queue types that cannot be
+    /// backed by the actual presenter queue.
+    graphics_queue_flags: u32 = 0,
 
     /// When these differ every presented image needs a queue-family ownership
     /// transfer, which is a different command recording — not a detail the
@@ -219,14 +223,22 @@ pub fn selectQueueFamilies(
         if (family.queue_count == 0) continue;
         const supports_graphics = family.queue_flags & abi.QUEUE_GRAPHICS_BIT != 0;
         if (supports_graphics and presents) {
-            return .{ .graphics_family = @intCast(index), .present_family = @intCast(index) };
+            return .{
+                .graphics_family = @intCast(index),
+                .present_family = @intCast(index),
+                .graphics_queue_flags = family.queue_flags,
+            };
         }
         if (supports_graphics and graphics == null) graphics = @intCast(index);
         if (presents and present == null) present = @intCast(index);
     }
     if (graphics == null) return error.NoGraphicsQueue;
     if (present == null) return error.NoPresentQueue;
-    return .{ .graphics_family = graphics.?, .present_family = present.? };
+    return .{
+        .graphics_family = graphics.?,
+        .present_family = present.?,
+        .graphics_queue_flags = families[graphics.?].queue_flags,
+    };
 }
 
 pub fn selectMemoryType(

@@ -192,12 +192,19 @@ pub const FORMAT_R32G32_SFLOAT: u32 = 103;
 pub const FORMAT_R32G32B32_SFLOAT: u32 = 106;
 pub const FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
 pub const FORMAT_BC1_RGBA_UNORM_BLOCK: u32 = 133;
+pub const FORMAT_BC1_RGBA_SRGB_BLOCK: u32 = 134;
 pub const FORMAT_BC2_UNORM_BLOCK: u32 = 135;
+pub const FORMAT_BC2_SRGB_BLOCK: u32 = 136;
 pub const FORMAT_BC3_UNORM_BLOCK: u32 = 137;
+pub const FORMAT_BC3_SRGB_BLOCK: u32 = 138;
 pub const FORMAT_BC4_UNORM_BLOCK: u32 = 139;
+pub const FORMAT_BC4_SNORM_BLOCK: u32 = 140;
 pub const FORMAT_BC5_UNORM_BLOCK: u32 = 141;
+pub const FORMAT_BC5_SNORM_BLOCK: u32 = 142;
 pub const FORMAT_BC6H_UFLOAT_BLOCK: u32 = 143;
+pub const FORMAT_BC6H_SFLOAT_BLOCK: u32 = 144;
 pub const FORMAT_BC7_UNORM_BLOCK: u32 = 145;
+pub const FORMAT_BC7_SRGB_BLOCK: u32 = 146;
 
 pub const COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
 
@@ -290,6 +297,7 @@ pub const FENCE_CREATE_SIGNALED_BIT: u32 = 0x0000_0001;
 pub const MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
 pub const MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
 pub const MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
+pub const MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x0000_0008;
 
 pub const QUEUE_FAMILY_IGNORED: u32 = 0xFFFF_FFFF;
 pub const WHOLE_SIZE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
@@ -1648,6 +1656,68 @@ pub const PfnCmdBeginQuery = *const fn (CommandBuffer, QueryPool, u32, u32) call
 pub const PfnCmdEndQuery = *const fn (CommandBuffer, QueryPool, u32) callconv(.c) void;
 pub const PfnCmdResetQueryPool = *const fn (CommandBuffer, QueryPool, u32, u32) callconv(.c) void;
 pub const PfnCmdCopyQueryPoolResults = *const fn (CommandBuffer, QueryPool, u32, u32, Buffer, u64, u64, u32) callconv(.c) void;
+
+/// Resource calls owned by a live Vulkan device. This value stays host-side;
+/// guest D3D12 interfaces must refer to Rosette-owned resource IDs instead of
+/// copying these handles or function pointers into guest address space.
+pub const ResourceDispatch = struct {
+    create_buffer: PfnCreateBuffer,
+    destroy_buffer: PfnDestroyBuffer,
+    get_buffer_memory_requirements: PfnGetBufferMemoryRequirements,
+    create_image: PfnCreateImage,
+    destroy_image: PfnDestroyImage,
+    get_image_memory_requirements: PfnGetImageMemoryRequirements,
+    allocate_memory: PfnAllocateMemory,
+    free_memory: PfnFreeMemory,
+    bind_buffer_memory: PfnBindBufferMemory,
+    bind_image_memory: PfnBindImageMemory,
+};
+
+/// A resource-capable device borrowed from the native window presenter. The
+/// owner remains responsible for device lifetime and queue retirement.
+pub const ResourceContext = struct {
+    physical_device: PhysicalDevice,
+    device: Device,
+    graphics_queue: Queue,
+    graphics_queue_family: u32,
+    memory_properties: PhysicalDeviceMemoryProperties,
+    dispatch: ResourceDispatch,
+};
+
+/// Command-recording and queue functions borrowed from the same live device
+/// as `ResourceContext`. A D3D12 adapter keeps this host-only; guest objects
+/// store Rosette IDs and never receive these Vulkan handles or function
+/// pointers.
+pub const CommandDispatch = struct {
+    create_command_pool: PfnCreateCommandPool,
+    destroy_command_pool: PfnDestroyCommandPool,
+    reset_command_pool: PfnResetCommandPool,
+    allocate_command_buffers: PfnAllocateCommandBuffers,
+    free_command_buffers: PfnFreeCommandBuffers,
+    begin_command_buffer: PfnBeginCommandBuffer,
+    end_command_buffer: PfnEndCommandBuffer,
+    reset_command_buffer: PfnResetCommandBuffer,
+    create_fence: PfnCreateFence,
+    destroy_fence: PfnDestroyFence,
+    get_fence_status: PfnGetFenceStatus,
+    queue_submit: PfnQueueSubmit,
+    queue_wait_idle: PfnQueueWaitIdle,
+    cmd_pipeline_barrier: PfnCmdPipelineBarrier,
+};
+
+/// A command-capable host queue borrowed from the native presenter. It is
+/// available only after the presenter has completed its surface/device and
+/// frame-resource bring-up.
+pub const CommandContext = struct {
+    device: Device,
+    queue: Queue,
+    queue_family: u32,
+    /// Vulkan externally synchronizes queue access. The presenter and the
+    /// D3D12 adapter borrow the same native queue, so both must take this
+    /// host-only lock around queue submit/idle operations.
+    queue_mutex: *std.atomic.Mutex,
+    dispatch: CommandDispatch,
+};
 
 // A wrong offset here is silent at runtime, so the sizes the specification
 // fixes are checked at compile time instead.
