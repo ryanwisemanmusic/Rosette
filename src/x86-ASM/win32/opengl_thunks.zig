@@ -8,7 +8,8 @@ const gdi = @import("gdi_thunks.zig");
 const heap = @import("../heap/runtime.zig");
 const execution_engine = @import("../execution_engine.zig");
 
-const gl_context_handle: u32 = 0xF600_0001;
+// WGL contexts are distinct from the file-handle range (0xF600_0000).
+const gl_context_handle: u32 = 0xFD00_0002;
 const gl_string_capacity: u32 = 16 * 1024;
 const max_call_arguments = 20;
 var gl_tex_image_trace_count: u32 = 0;
