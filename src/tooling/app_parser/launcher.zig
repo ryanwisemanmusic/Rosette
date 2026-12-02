@@ -182,12 +182,12 @@ pub fn diagnoseMachO(data: []const u8) LaunchDiagnostic {
         const cputype = std.mem.readInt(u32, data[4..8], .little);
         if (cputype == macho.CPU_TYPE_I386) {
             return LaunchDiagnostic{
-                .strategy = .rosette_thunk,
+                .strategy = .unsupported_architecture,
                 .can_launch = false,
                 .architecture = "i386",
                 .machine_readable = true,
-                .reason = "32-bit Intel binary requires thunking on ARM64",
-                .suggestion = "use rosette_thunk launch strategy to wrap the 32-bit binary",
+                .reason = "32-bit Intel Mach-O execution is not implemented by the current Rosette runtime",
+                .suggestion = "use a supported x86_64 Mach-O build or provide a Windows PE32 build for the PE32 runtime",
             };
         }
         return LaunchDiagnostic{
@@ -252,7 +252,7 @@ pub fn diagnoseMachO(data: []const u8) LaunchDiagnostic {
     };
 }
 
-test "diagnose i386 executable" {
+test "diagnose i386 executable as unsupported until an i386 Mach-O runtime exists" {
     var hdr = macho.MachHeader32{
         .magic = macho.MH_MAGIC,
         .cputype = macho.CPU_TYPE_I386,
@@ -267,7 +267,8 @@ test "diagnose i386 executable" {
     const diag = diagnoseMachO(bytes);
     try std.testing.expectEqual(false, diag.can_launch);
     try std.testing.expectEqualStrings("i386", diag.architecture);
-    try std.testing.expect(diag.strategy == .rosette_thunk);
+    try std.testing.expect(diag.strategy == .unsupported_architecture);
+    try std.testing.expect(std.mem.indexOf(u8, diag.reason, "not implemented") != null);
 }
 
 test "diagnose x86_64 executable" {

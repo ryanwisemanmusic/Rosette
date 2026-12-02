@@ -14,6 +14,7 @@ pub const MH_DYLIB: u32 = 6;
 pub const MH_BUNDLE: u32 = 8;
 
 pub const LC_SEGMENT: u32 = 0x01;
+pub const LC_UNIXTHREAD: u32 = 0x05;
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_SYMTAB: u32 = 0x02;
 pub const LC_DYSYMTAB: u32 = 0x0B;
@@ -39,7 +40,14 @@ pub const LC_LINKER_OPTION: u32 = 0x2D;
 pub const LC_RPATH: u32 = 0x1C | 0x80000000;
 pub const LC_BUILD_VERSION: u32 = 0x32;
 
-pub const MachHeader32 = packed struct {
+const I386_THREAD_STATE_FLAVOR: u32 = 1;
+const I386_THREAD_STATE_WORDS: u32 = 16;
+const I386_THREAD_STATE_EIP_WORD: usize = 10;
+const X86_THREAD_STATE64_FLAVOR: u32 = 4;
+const X86_THREAD_STATE64_WORDS: u32 = 42;
+const X86_THREAD_STATE64_RIP_QWORD: usize = 16;
+
+pub const MachHeader32 = extern struct {
     magic: u32,
     cputype: u32,
     cpusubtype: u32,
@@ -49,7 +57,7 @@ pub const MachHeader32 = packed struct {
     flags: u32,
 };
 
-pub const MachHeader64 = packed struct {
+pub const MachHeader64 = extern struct {
     magic: u32,
     cputype: u32,
     cpusubtype: u32,
@@ -300,24 +308,28 @@ pub fn parseMachO(allocator: std.mem.Allocator, data: []const u8) !MachImage {
     var code_signature_size: u32 = 0;
 
     var pos: usize = header_size;
-    const cmds_end = pos + header32.sizeofcmds;
+    const command_bytes: usize = @intCast(header32.sizeofcmds);
+    const cmds_end = std.math.add(usize, pos, command_bytes) catch return error.TruncatedMachO;
+    if (cmds_end > data.len) return error.TruncatedMachO;
 
     for (0..header32.ncmds) |_| {
-        if (pos + 8 > data.len) break;
+        if (pos + 8 > cmds_end) return error.TruncatedLoadCommands;
         const cmd = std.mem.readInt(u32, data[pos + 0 ..][0..4], endian);
         const cmdsize = std.mem.readInt(u32, data[pos + 4 ..][0..4], endian);
-        if (cmdsize < 8 or pos + cmdsize > data.len) break;
+        if (cmdsize < 8 or @as(usize, @intCast(cmdsize)) > cmds_end - pos) return error.MalformedLoadCommand;
 
         switch (cmd) {
             LC_SEGMENT => {
+                if (cmdsize < 56) return error.MalformedLoadCommand;
                 const seg_name_end = std.mem.indexOfScalar(u8, data[pos + 8 .. pos + 24], 0) orelse 16;
                 const segname = try allocator.dupe(u8, data[pos + 8 .. pos + 8 + seg_name_end]);
                 const vmaddr = std.mem.readInt(u32, data[pos + 24 ..][0..4], endian);
                 const vmsize = std.mem.readInt(u32, data[pos + 28 ..][0..4], endian);
                 const fileoff = std.mem.readInt(u32, data[pos + 32 ..][0..4], endian);
                 const filesize = std.mem.readInt(u32, data[pos + 36 ..][0..4], endian);
-                const maxprot = std.mem.readInt(u32, data[pos + 40 ..][0..4], endian);
+                const initprot = std.mem.readInt(u32, data[pos + 44 ..][0..4], endian);
                 const nsects = std.mem.readInt(u32, data[pos + 48 ..][0..4], endian);
+                if (nsects > (cmdsize - 56) / 68) return error.MalformedLoadCommand;
 
                 var sections: std.ArrayList(MachSection) = .empty;
                 errdefer {
@@ -330,7 +342,6 @@ pub fn parseMachO(allocator: std.mem.Allocator, data: []const u8) !MachImage {
 
                 var sec_pos = pos + 56;
                 for (0..nsects) |_| {
-                    if (sec_pos + 68 > data.len) break;
                     const s_name_end = std.mem.indexOfScalar(u8, data[sec_pos .. sec_pos + 16], 0) orelse 16;
                     const g_name_end = std.mem.indexOfScalar(u8, data[sec_pos + 16 .. sec_pos + 32], 0) orelse 16;
                     const sectname = try allocator.dupe(u8, data[sec_pos .. sec_pos + s_name_end]);
@@ -352,11 +363,12 @@ pub fn parseMachO(allocator: std.mem.Allocator, data: []const u8) !MachImage {
                     .vmsize = vmsize,
                     .fileoff = fileoff,
                     .filesize = filesize,
-                    .protections = maxprot,
+                    .protections = initprot,
                     .sections = try sections.toOwnedSlice(allocator),
                 });
             },
             LC_SEGMENT_64 => {
+                if (cmdsize < 72) return error.MalformedLoadCommand;
                 const seg_name_end = std.mem.indexOfScalar(u8, data[pos + 8 .. pos + 24], 0) orelse 16;
                 const segname = try allocator.dupe(u8, data[pos + 8 .. pos + 8 + seg_name_end]);
                 const vmaddr = std.mem.readInt(u64, data[pos + 24 ..][0..8], endian);
@@ -365,6 +377,7 @@ pub fn parseMachO(allocator: std.mem.Allocator, data: []const u8) !MachImage {
                 const filesize = std.mem.readInt(u64, data[pos + 48 ..][0..8], endian);
                 const initprot = std.mem.readInt(u32, data[pos + 60 ..][0..4], endian);
                 const nsects = std.mem.readInt(u32, data[pos + 64 ..][0..4], endian);
+                if (nsects > (cmdsize - 72) / 80) return error.MalformedLoadCommand;
 
                 var sections: std.ArrayList(MachSection) = .empty;
                 errdefer {
@@ -377,7 +390,6 @@ pub fn parseMachO(allocator: std.mem.Allocator, data: []const u8) !MachImage {
 
                 var sec_pos = pos + 72;
                 for (0..nsects) |_| {
-                    if (sec_pos + 80 > data.len) break;
                     const s_name_end = std.mem.indexOfScalar(u8, data[sec_pos .. sec_pos + 16], 0) orelse 16;
                     const g_name_end = std.mem.indexOfScalar(u8, data[sec_pos + 16 .. sec_pos + 32], 0) orelse 16;
                     const sectname = try allocator.dupe(u8, data[sec_pos .. sec_pos + s_name_end]);
@@ -404,14 +416,18 @@ pub fn parseMachO(allocator: std.mem.Allocator, data: []const u8) !MachImage {
                 });
             },
             LC_LOAD_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB, LC_REEXPORT_DYLIB => {
-                const dylib_data = data[pos + 8 .. pos + cmdsize];
-                if (dylib_data.len >= 12) {
-                    const name_offset = std.mem.readInt(u32, dylib_data[8..12], endian);
-                    const cur_ver = std.mem.readInt(u32, dylib_data[4..8], endian);
-                    const compat_ver = std.mem.readInt(u32, dylib_data[8..12], endian);
-                    if (name_offset < dylib_data.len) {
-                        const name_end = std.mem.indexOfScalar(u8, dylib_data[name_offset..], 0) orelse (dylib_data.len - name_offset);
-                        const name = try allocator.dupe(u8, dylib_data[name_offset..][0..name_end]);
+                if (cmdsize >= 24) {
+                    const name_offset = std.mem.readInt(u32, data[pos + 8 ..][0..4], endian);
+                    const cur_ver = std.mem.readInt(u32, data[pos + 16 ..][0..4], endian);
+                    const compat_ver = std.mem.readInt(u32, data[pos + 20 ..][0..4], endian);
+                    // dylib_command.dylib.name.offset is relative to the
+                    // start of the load command, not the embedded dylib
+                    // struct at command+8.
+                    if (name_offset >= 24 and name_offset < cmdsize) {
+                        const name_start = pos + name_offset;
+                        const name_len = @as(usize, @intCast(pos + cmdsize - name_start));
+                        const name_end = std.mem.indexOfScalar(u8, data[name_start..][0..name_len], 0) orelse name_len;
+                        const name = try allocator.dupe(u8, data[name_start..][0..name_end]);
                         try dylibs.append(allocator, .{
                             .name = name,
                             .current_version = cur_ver,
@@ -432,6 +448,32 @@ pub fn parseMachO(allocator: std.mem.Allocator, data: []const u8) !MachImage {
                     entry_point = std.mem.readInt(u64, data[pos + 8 ..][0..8], endian);
                 }
             },
+            LC_UNIXTHREAD => {
+                // Legacy 32-bit macOS executables store their initial CPU
+                // state in LC_UNIXTHREAD rather than LC_MAIN.  The first
+                // thread-state words are flavor and count; i386 registers
+                // then follow in the Darwin x86_thread_state32_t order
+                // (eax..gs), with EIP at word 10.
+                if (cmdsize >= 16 and pos + 16 <= data.len) {
+                    const flavor = std.mem.readInt(u32, data[pos + 8 ..][0..4], endian);
+                    const count = std.mem.readInt(u32, data[pos + 12 ..][0..4], endian);
+                    if (header32.cputype == CPU_TYPE_I386 and
+                        flavor == I386_THREAD_STATE_FLAVOR and
+                        count >= I386_THREAD_STATE_WORDS and
+                        cmdsize >= 16 + I386_THREAD_STATE_WORDS * 4)
+                    {
+                        const eip_offset = pos + 16 + I386_THREAD_STATE_EIP_WORD * 4;
+                        entry_point = std.mem.readInt(u32, data[eip_offset..][0..4], endian);
+                    } else if (header32.cputype == CPU_TYPE_X86_64 and
+                        flavor == X86_THREAD_STATE64_FLAVOR and
+                        count >= X86_THREAD_STATE64_WORDS and
+                        cmdsize >= 16 + X86_THREAD_STATE64_WORDS * 4)
+                    {
+                        const rip_offset = pos + 16 + X86_THREAD_STATE64_RIP_QWORD * 8;
+                        entry_point = std.mem.readInt(u64, data[rip_offset..][0..8], endian);
+                    }
+                }
+            },
             LC_CODE_SIGNATURE => {
                 if (pos + 8 + 8 <= data.len) {
                     code_signature_offset = std.mem.readInt(u32, data[pos + 8 ..][0..4], endian);
@@ -441,7 +483,7 @@ pub fn parseMachO(allocator: std.mem.Allocator, data: []const u8) !MachImage {
             else => {},
         }
 
-        pos += cmdsize;
+        pos += @intCast(cmdsize);
         if (pos >= cmds_end) break;
     }
 
@@ -474,6 +516,7 @@ fn bufferFromHex(s: []const u8) [16]u8 {
 }
 
 test "parse i386 Mach-O header" {
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(MachHeader32));
     var hdr = MachHeader32{
         .magic = MH_MAGIC,
         .cputype = CPU_TYPE_I386,
@@ -580,9 +623,75 @@ test "parse with segment and section" {
     defer image.deinit();
     try std.testing.expectEqual(@as(usize, 1), image.segments.len);
     try std.testing.expectEqualStrings("__TEXT", image.segments[0].name);
+    try std.testing.expectEqual(@as(u32, 5), image.segments[0].protections);
     try std.testing.expectEqual(@as(u64, 0x1000), image.segments[0].vmaddr);
     try std.testing.expectEqual(@as(usize, 1), image.segments[0].sections.len);
     try std.testing.expectEqualStrings("__text", image.segments[0].sections[0].sectname);
+}
+
+test "dylib dependency name offset is relative to the load command" {
+    const name = "@loader_path/libsteam_api.dylib";
+    const command_size: u32 = @intCast(24 + name.len + 1);
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(std.testing.allocator);
+
+    const header = MachHeader32{
+        .magic = MH_MAGIC,
+        .cputype = CPU_TYPE_I386,
+        .cpusubtype = 3,
+        .filetype = MH_EXECUTE,
+        .ncmds = 1,
+        .sizeofcmds = command_size,
+        .flags = 0,
+    };
+    try data.appendSlice(std.testing.allocator, std.mem.asBytes(&header));
+
+    const command = try std.testing.allocator.alloc(u8, command_size);
+    defer std.testing.allocator.free(command);
+    @memset(command, 0);
+    std.mem.writeInt(u32, command[0..4], LC_LOAD_DYLIB, .little);
+    std.mem.writeInt(u32, command[4..8], command_size, .little);
+    std.mem.writeInt(u32, command[8..12], 24, .little);
+    std.mem.writeInt(u32, command[16..20], 0x0001_0000, .little);
+    std.mem.writeInt(u32, command[20..24], 0x0001_0000, .little);
+    @memcpy(command[24 .. 24 + name.len], name);
+    try data.appendSlice(std.testing.allocator, command);
+
+    var image = try parseMachO(std.testing.allocator, data.items);
+    defer image.deinit();
+    try std.testing.expectEqual(@as(usize, 1), image.dylibs.len);
+    try std.testing.expectEqualStrings(name, image.dylibs[0].name);
+}
+
+test "i386 LC_UNIXTHREAD supplies the initial EIP" {
+    const command_size: u32 = 80;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(std.testing.allocator);
+
+    const header = MachHeader32{
+        .magic = MH_MAGIC,
+        .cputype = CPU_TYPE_I386,
+        .cpusubtype = 3,
+        .filetype = MH_EXECUTE,
+        .ncmds = 1,
+        .sizeofcmds = command_size,
+        .flags = 0,
+    };
+    try data.appendSlice(std.testing.allocator, std.mem.asBytes(&header));
+
+    const command = try std.testing.allocator.alloc(u8, command_size);
+    defer std.testing.allocator.free(command);
+    @memset(command, 0);
+    std.mem.writeInt(u32, command[0..4], LC_UNIXTHREAD, .little);
+    std.mem.writeInt(u32, command[4..8], command_size, .little);
+    std.mem.writeInt(u32, command[8..12], I386_THREAD_STATE_FLAVOR, .little);
+    std.mem.writeInt(u32, command[12..16], I386_THREAD_STATE_WORDS, .little);
+    std.mem.writeInt(u32, command[56..60], 0x1af0, .little);
+    try data.appendSlice(std.testing.allocator, command);
+
+    var image = try parseMachO(std.testing.allocator, data.items);
+    defer image.deinit();
+    try std.testing.expectEqual(@as(u64, 0x1af0), image.entry_point);
 }
 
 test "reject invalid magic" {
