@@ -1,5 +1,6 @@
 #import <OpenGL/gl.h>
 #import <OpenGL/glu.h>
+#import <OpenGL/glext.h>
 
 #include <stdint.h>
 #include <stddef.h>
@@ -138,6 +139,11 @@ static unsigned int g_rosette_list_trace_count;
 static unsigned int g_rosette_list_call_trace_count;
 static unsigned int g_rosette_gen_trace_count;
 static unsigned int g_rosette_parameter_trace_count;
+static unsigned int g_rosette_vertex_trace_count;
+static unsigned int g_rosette_draw_trace_count;
+static unsigned int g_rosette_rect_trace_count;
+static unsigned int g_rosette_capability_trace_count;
+static unsigned int g_rosette_unhandled_gl_count;
 static GLuint g_rosette_compiling_list;
 static int g_rosette_texture_2d_enabled;
 static atomic_int g_rosette_gl_trace_enabled_cache = ATOMIC_VAR_INIT(-1);
@@ -154,6 +160,38 @@ static int RosetteGlTraceEnabled(void) {
       memory_order_release, memory_order_relaxed);
   return atomic_load_explicit(&g_rosette_gl_trace_enabled_cache,
                               memory_order_acquire);
+}
+
+static void RosetteTraceRect(const char *operation, GLint x, GLint y,
+                             GLsizei width, GLsizei height,
+                             GLint scaled_x, GLint scaled_y,
+                             GLsizei scaled_width, GLsizei scaled_height,
+                             double scale, double offset_x,
+                             double offset_y) {
+  if (!RosetteGlTraceEnabled() || g_rosette_rect_trace_count >= 96u) return;
+  ++g_rosette_rect_trace_count;
+  fprintf(stderr,
+          "PE32_GL: %s input=%d,%d %dx%d output=%d,%d %dx%d scale=%.6g offset=%.6g,%.6g\n",
+          operation, x, y, width, height, scaled_x, scaled_y,
+          scaled_width, scaled_height, scale, offset_x, offset_y);
+}
+
+static void RosetteTraceCapability(const char *operation, GLenum capability) {
+  if (!RosetteGlTraceEnabled() || g_rosette_capability_trace_count >= 128u)
+    return;
+  ++g_rosette_capability_trace_count;
+  fprintf(stderr, "PE32_GL: %s capability=0x%X list=%u\n", operation,
+          capability, g_rosette_compiling_list);
+}
+
+static void RosetteTraceVertex(const char *operation, double x, double y,
+                               double z) {
+  if (!RosetteGlTraceEnabled() || g_rosette_vertex_trace_count >= 256u) return;
+  ++g_rosette_vertex_trace_count;
+  fprintf(stderr,
+          "PE32_GL: %s list=%u texture=%u texture_2d=%d xyz=%.9g,%.9g,%.9g\n",
+          operation, g_rosette_compiling_list, g_rosette_bound_texture_2d,
+          g_rosette_texture_2d_enabled, x, y, z);
 }
 
 static unsigned int RosetteColorIndexBits(GLint internal_format);
@@ -665,6 +703,10 @@ static size_t RosetteTextureEnvironmentParameterCount(GLenum pname) {
   return pname == GL_TEXTURE_ENV_COLOR ? 4u : 1u;
 }
 
+static size_t RosetteTexGenParameterCount(GLenum pname) {
+  return pname == GL_OBJECT_PLANE || pname == GL_EYE_PLANE ? 4u : 1u;
+}
+
 static int RosetteCopyGlString(GLenum name, uint8_t *memory, size_t memory_size,
                                uint32_t guest_base, uint64_t output_address) {
   uint8_t *output = RosetteGuestPointer(memory, memory_size, guest_base,
@@ -675,12 +717,30 @@ static int RosetteCopyGlString(GLenum name, uint8_t *memory, size_t memory_size,
   const size_t value_len = strnlen((const char *)value, 15000u);
   memcpy(output, value, value_len);
   size_t length = value_len;
-  if (name == GL_EXTENSIONS &&
-      strstr((const char *)value, "GL_EXT_paletted_texture") == NULL) {
-    static const char extension[] = " GL_EXT_paletted_texture";
-    if (length + sizeof(extension) <= 16384u) {
-      memcpy(output + length, extension, sizeof(extension));
-      length += sizeof(extension) - 1u;
+  output[length] = 0;
+  if (name == GL_EXTENSIONS) {
+    // Rosette implements these compatibility aliases in its fixed-function
+    // bridge: palette uploads are expanded to RGBA, multitexture routes to
+    // the host's ARB/core entrypoints, and compiled-array locking is a hint.
+    static const char *const compatibility_extensions[] = {
+        "GL_ARB_multitexture",
+        "GL_EXT_paletted_texture",
+        "GL_SGIS_multitexture",
+        "GL_EXT_texture_object",
+        "GL_EXT_compiled_vertex_array",
+        "GL_EXT_framebuffer_object",
+        "GL_EXT_framebuffer_multisample",
+        "GL_EXT_framebuffer_blit",
+    };
+    for (size_t i = 0; i < sizeof(compatibility_extensions) /
+                            sizeof(compatibility_extensions[0]); ++i) {
+      const char *extension = compatibility_extensions[i];
+      if (strstr((const char *)output, extension) != NULL) continue;
+      const size_t extension_length = strlen(extension);
+      if (length + extension_length + 2u > 16384u) break;
+      output[length++] = ' ';
+      memcpy(output + length, extension, extension_length);
+      length += extension_length;
     }
   }
   output[length] = 0;
@@ -710,22 +770,69 @@ uint64_t rosette_macho_legacy_gl_dispatch(
     }
   }
   else if (strcmp(name, "glEnd") == 0) glEnd();
-  else if (strcmp(name, "glVertex3f") == 0) glVertex3f(RosetteFloat32(a, 0), RosetteFloat32(a, 1), RosetteFloat32(a, 2));
-  else if (strcmp(name, "glVertex2f") == 0) glVertex2f(RosetteFloat32(a, 0), RosetteFloat32(a, 1));
+  else if (strcmp(name, "glListBase") == 0) glListBase((GLuint)a[0]);
+  else if (strcmp(name, "glLogicOp") == 0) glLogicOp((GLenum)a[0]);
+  else if (strcmp(name, "glClearColor") == 0) glClearColor(RosetteFloat32(a, 0), RosetteFloat32(a, 1), RosetteFloat32(a, 2), RosetteFloat32(a, 3));
+  else if (strcmp(name, "glAlphaFunc") == 0) glAlphaFunc((GLenum)a[0], RosetteFloat32(a, 1));
+  else if (strcmp(name, "glColor4f") == 0) glColor4f(RosetteFloat32(a, 0), RosetteFloat32(a, 1), RosetteFloat32(a, 2), RosetteFloat32(a, 3));
+  else if (strcmp(name, "glColor4ub") == 0) glColor4ub((GLubyte)a[0], (GLubyte)a[1], (GLubyte)a[2], (GLubyte)a[3]);
+  else if (strcmp(name, "glColor3ub") == 0) glColor3ub((GLubyte)a[0], (GLubyte)a[1], (GLubyte)a[2]);
+  else if (strcmp(name, "glOrtho") == 0) glOrtho(RosetteFloat64(a, 0), RosetteFloat64(a, 2), RosetteFloat64(a, 4), RosetteFloat64(a, 6), RosetteFloat64(a, 8), RosetteFloat64(a, 10));
+  else if (strcmp(name, "glFrustum") == 0) glFrustum(RosetteFloat64(a, 0), RosetteFloat64(a, 2), RosetteFloat64(a, 4), RosetteFloat64(a, 6), RosetteFloat64(a, 8), RosetteFloat64(a, 10));
+  else if (strcmp(name, "glVertex3f") == 0) {
+    const GLfloat x = RosetteFloat32(a, 0), y = RosetteFloat32(a, 1),
+                  z = RosetteFloat32(a, 2);
+    glVertex3f(x, y, z);
+    RosetteTraceVertex("glVertex3f", x, y, z);
+  } else if (strcmp(name, "glVertex3i") == 0) {
+    glVertex3i((GLint)a[0], (GLint)a[1], (GLint)a[2]);
+    RosetteTraceVertex("glVertex3i", (GLint)a[0], (GLint)a[1],
+                       (GLint)a[2]);
+  } else if (strcmp(name, "glVertex2f") == 0) {
+    const GLfloat x = RosetteFloat32(a, 0), y = RosetteFloat32(a, 1);
+    glVertex2f(x, y);
+    RosetteTraceVertex("glVertex2f", x, y, 0.0);
+  } else if (strcmp(name, "glVertex2i") == 0) {
+    glVertex2i((GLint)a[0], (GLint)a[1]);
+    RosetteTraceVertex("glVertex2i", (GLint)a[0], (GLint)a[1], 0.0);
+  }
+  else if (strcmp(name, "glVertex4f") == 0) glVertex4f(RosetteFloat32(a, 0), RosetteFloat32(a, 1), RosetteFloat32(a, 2), RosetteFloat32(a, 3));
+  else if (strcmp(name, "glVertex3d") == 0) glVertex3d(RosetteFloat64(a, 0), RosetteFloat64(a, 2), RosetteFloat64(a, 4));
+  else if (strcmp(name, "glVertex2d") == 0) glVertex2d(RosetteFloat64(a, 0), RosetteFloat64(a, 2));
   else if (strcmp(name, "glVertex3dv") == 0) {
     const GLdouble *v = RosetteGuestPointer(memory, memory_size, guest_base, a[0], 3u * sizeof(GLdouble));
     if (!v) return 0; glVertex3dv(v);
   } else if (strcmp(name, "glNormal3f") == 0) glNormal3f(RosetteFloat32(a, 0), RosetteFloat32(a, 1), RosetteFloat32(a, 2));
+  else if (strcmp(name, "glNormal3d") == 0) glNormal3d(RosetteFloat64(a, 0), RosetteFloat64(a, 2), RosetteFloat64(a, 4));
+  else if (strcmp(name, "glNormal3i") == 0) glNormal3i((GLint)a[0], (GLint)a[1], (GLint)a[2]);
+  else if (strcmp(name, "glNormal3fv") == 0) {
+    const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[0], 3u * sizeof(GLfloat));
+    if (!v) return 0; glNormal3fv(v);
+  }
   else if (strcmp(name, "glNormal3dv") == 0) {
     const GLdouble *v = RosetteGuestPointer(memory, memory_size, guest_base, a[0], 3u * sizeof(GLdouble));
     if (!v) return 0; glNormal3dv(v);
   } else if (strcmp(name, "glColor3f") == 0) glColor3f(RosetteFloat32(a, 0), RosetteFloat32(a, 1), RosetteFloat32(a, 2));
+  else if (strcmp(name, "glColor4d") == 0) glColor4d(RosetteFloat64(a, 0), RosetteFloat64(a, 2), RosetteFloat64(a, 4), RosetteFloat64(a, 6));
+  else if (strcmp(name, "glColor3d") == 0) glColor3d(RosetteFloat64(a, 0), RosetteFloat64(a, 2), RosetteFloat64(a, 4));
+  else if (strcmp(name, "glColor3i") == 0) glColor3i((GLint)a[0], (GLint)a[1], (GLint)a[2]);
+  else if (strcmp(name, "glColor4i") == 0) glColor4i((GLint)a[0], (GLint)a[1], (GLint)a[2], (GLint)a[3]);
   else if (strcmp(name, "glColor3fv") == 0) {
     const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[0], 3u * sizeof(GLfloat));
     if (!v) return 0; glColor3fv(v);
   } else if (strcmp(name, "glColor4fv") == 0) {
     const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[0], 4u * sizeof(GLfloat));
     if (!v) return 0; glColor4fv(v);
+  } else if (strcmp(name, "glColor3dv") == 0 || strcmp(name, "glColor4dv") == 0) {
+    const size_t count = name[7] == '3' ? 3u : 4u;
+    const GLdouble *v = RosetteGuestPointer(memory, memory_size, guest_base, a[0], count * sizeof(GLdouble));
+    if (!v) return 0;
+    if (count == 3u) glColor3dv(v); else glColor4dv(v);
+  } else if (strcmp(name, "glColor3ubv") == 0 || strcmp(name, "glColor4ubv") == 0) {
+    const size_t count = name[7] == '3' ? 3u : 4u;
+    const GLubyte *v = RosetteGuestPointer(memory, memory_size, guest_base, a[0], count);
+    if (!v) return 0;
+    if (count == 3u) glColor3ubv(v); else glColor4ubv(v);
   } else if (strcmp(name, "glTexCoord2f") == 0) {
     const GLfloat s = RosetteFloat32(a, 0);
     const GLfloat t = RosetteFloat32(a, 1);
@@ -738,6 +845,15 @@ uint64_t rosette_macho_legacy_gl_dispatch(
               g_rosette_texture_2d_enabled,
               (double)s, (double)t);
     }
+  } else if (strcmp(name, "glTexCoord1f") == 0) glTexCoord1f(RosetteFloat32(a, 0));
+  else if (strcmp(name, "glTexCoord2i") == 0) glTexCoord2i((GLint)a[0], (GLint)a[1]);
+  else if (strcmp(name, "glTexCoord3f") == 0) glTexCoord3f(RosetteFloat32(a, 0), RosetteFloat32(a, 1), RosetteFloat32(a, 2));
+  else if (strcmp(name, "glTexCoord4f") == 0) glTexCoord4f(RosetteFloat32(a, 0), RosetteFloat32(a, 1), RosetteFloat32(a, 2), RosetteFloat32(a, 3));
+  else if (strcmp(name, "glTexCoord2fv") == 0 || strcmp(name, "glTexCoord3fv") == 0 || strcmp(name, "glTexCoord4fv") == 0) {
+    const size_t count = (size_t)(name[10] - '0');
+    const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[0], count * sizeof(GLfloat));
+    if (!v) return 0;
+    if (count == 2u) glTexCoord2fv(v); else if (count == 3u) glTexCoord3fv(v); else glTexCoord4fv(v);
   } else if (strcmp(name, "glTexCoord2d") == 0) {
     const GLdouble s = RosetteFloat64(a, 0);
     const GLdouble t = RosetteFloat64(a, 2);
@@ -750,9 +866,30 @@ uint64_t rosette_macho_legacy_gl_dispatch(
               g_rosette_texture_2d_enabled,
               s, t);
     }
+  } else if (strcmp(name, "glActiveTextureARB") == 0 || strcmp(name, "glActiveTexture") == 0) glActiveTexture((GLenum)a[0]);
+  else if (strcmp(name, "glClientActiveTextureARB") == 0 || strcmp(name, "glClientActiveTexture") == 0) glClientActiveTexture((GLenum)a[0]);
+  else if (strcmp(name, "glMultiTexCoord2fARB") == 0) glMultiTexCoord2f((GLenum)a[0], RosetteFloat32(a, 1), RosetteFloat32(a, 2));
+  else if (strcmp(name, "glMTexCoord2fSGIS") == 0) {
+    GLenum target = (GLenum)a[0];
+    if (target >= 0x835Eu && target < 0x8366u) target = 0x84C0u + (target - 0x835Eu);
+    glMultiTexCoord2f(target, RosetteFloat32(a, 1), RosetteFloat32(a, 2));
+  }
+  else if (strcmp(name, "glSelectTextureSGIS") == 0) {
+    GLenum target = (GLenum)a[0];
+    if (target >= 0x835Eu && target < 0x8366u) target = 0x84C0u + (target - 0x835Eu);
+    glActiveTexture(target);
   }
   else if (strcmp(name, "glMatrixMode") == 0) glMatrixMode((GLenum)a[0]);
   else if (strcmp(name, "glLoadIdentity") == 0) glLoadIdentity();
+  else if (strcmp(name, "glLoadMatrixf") == 0 || strcmp(name, "glMultMatrixf") == 0) {
+    const GLfloat *matrix = RosetteGuestPointer(memory, memory_size, guest_base, a[0], 16u * sizeof(GLfloat));
+    if (!matrix) return 0;
+    if (name[2] == 'L') glLoadMatrixf(matrix); else glMultMatrixf(matrix);
+  } else if (strcmp(name, "glLoadMatrixd") == 0 || strcmp(name, "glMultMatrixd") == 0) {
+    const GLdouble *matrix = RosetteGuestPointer(memory, memory_size, guest_base, a[0], 16u * sizeof(GLdouble));
+    if (!matrix) return 0;
+    if (name[2] == 'L') glLoadMatrixd(matrix); else glMultMatrixd(matrix);
+  }
   else if (strcmp(name, "glPushMatrix") == 0) glPushMatrix();
   else if (strcmp(name, "glPopMatrix") == 0) glPopMatrix();
   else if (strcmp(name, "glTranslatef") == 0) glTranslatef(RosetteFloat32(a, 0), RosetteFloat32(a, 1), RosetteFloat32(a, 2));
@@ -762,6 +899,7 @@ uint64_t rosette_macho_legacy_gl_dispatch(
   else if (strcmp(name, "glScaled") == 0) glScaled(RosetteFloat64(a, 0), RosetteFloat64(a, 2), RosetteFloat64(a, 4));
   else if (strcmp(name, "glEnable") == 0) {
     glEnable((GLenum)a[0]);
+    RosetteTraceCapability("glEnable", (GLenum)a[0]);
     if ((GLenum)a[0] == GL_TEXTURE_2D) g_rosette_texture_2d_enabled = 1;
     if ((GLenum)a[0] == GL_TEXTURE_2D && RosetteGlTraceEnabled() &&
         g_rosette_texture_enable_trace_count < 128u) {
@@ -771,6 +909,7 @@ uint64_t rosette_macho_legacy_gl_dispatch(
     }
   } else if (strcmp(name, "glDisable") == 0) {
     glDisable((GLenum)a[0]);
+    RosetteTraceCapability("glDisable", (GLenum)a[0]);
     if ((GLenum)a[0] == GL_TEXTURE_2D) g_rosette_texture_2d_enabled = 0;
     if ((GLenum)a[0] == GL_TEXTURE_2D && RosetteGlTraceEnabled() &&
         g_rosette_texture_enable_trace_count < 128u) {
@@ -779,22 +918,138 @@ uint64_t rosette_macho_legacy_gl_dispatch(
               g_rosette_compiling_list);
     }
   }
+  else if (strcmp(name, "glDepthFunc") == 0) glDepthFunc((GLenum)a[0]);
+  else if (strcmp(name, "glDepthMask") == 0) glDepthMask((GLboolean)a[0]);
+  else if (strcmp(name, "glDepthRange") == 0) glDepthRange(RosetteFloat64(a, 0), RosetteFloat64(a, 2));
+  else if (strcmp(name, "glColorMask") == 0) glColorMask((GLboolean)a[0], (GLboolean)a[1], (GLboolean)a[2], (GLboolean)a[3]);
+  else if (strcmp(name, "glClearStencil") == 0) glClearStencil((GLint)a[0]);
+  else if (strcmp(name, "glLineWidth") == 0) glLineWidth(RosetteFloat32(a, 0));
+  else if (strcmp(name, "glPointSize") == 0) glPointSize(RosetteFloat32(a, 0));
+  else if (strcmp(name, "glBitmap") == 0) {
+    const GLsizei width = (GLsizei)a[0];
+    const GLsizei height = (GLsizei)a[1];
+    if (width < 0 || height < 0 || width > 16384 || height > 16384) return 0;
+    GLint alignment = 4, row_length = 0, skip_rows = 0, skip_pixels = 0;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
+    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
+    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+    if (row_length < 0 || skip_rows < 0 || skip_pixels < 0) return 0;
+    const size_t source_width = (size_t)(row_length > 0 ? row_length : width);
+    if (source_width > SIZE_MAX - 7u) return 0;
+    const size_t row_stride = RosetteAlignedRowBytes((source_width + 7u) / 8u,
+                                                     alignment);
+    const size_t skip_row_count = (size_t)skip_rows;
+    if (row_stride != 0u && skip_row_count > SIZE_MAX / row_stride) return 0;
+    const size_t skip_row_bytes = skip_row_count * row_stride;
+    const size_t skip_pixel_count = (size_t)skip_pixels;
+    const size_t skip_pixel_bytes = skip_pixel_count / 8u;
+    const size_t active_row_bytes =
+        (skip_pixel_count % 8u + (size_t)width + 7u) / 8u;
+    if (skip_pixel_bytes > SIZE_MAX - skip_row_bytes ||
+        skip_row_bytes + skip_pixel_bytes > SIZE_MAX - active_row_bytes) return 0;
+    size_t required_size = skip_row_bytes + skip_pixel_bytes + active_row_bytes;
+    if (height > 0 && row_stride != 0u) {
+      const size_t preceding_rows = (size_t)(height - 1);
+      if (preceding_rows > (SIZE_MAX - required_size) / row_stride) return 0;
+      required_size += preceding_rows * row_stride;
+    }
+    const GLubyte *bitmap = NULL;
+    if (a[6] != 0) {
+      bitmap = RosetteGuestPointer(memory, memory_size, guest_base, a[6],
+                                   width == 0 || height == 0 ? 0u : required_size);
+      if (bitmap == NULL && width != 0 && height != 0) return 0;
+    } else if (width != 0 && height != 0) {
+      return 0;
+    }
+    glBitmap(width, height, RosetteFloat32(a, 2), RosetteFloat32(a, 3),
+             RosetteFloat32(a, 4), RosetteFloat32(a, 5), bitmap);
+  }
+  else if (strcmp(name, "glPolygonOffset") == 0) glPolygonOffset(RosetteFloat32(a, 0), RosetteFloat32(a, 1));
+  else if (strcmp(name, "glStencilFunc") == 0) glStencilFunc((GLenum)a[0], (GLint)a[1], (GLuint)a[2]);
+  else if (strcmp(name, "glStencilMask") == 0) glStencilMask((GLuint)a[0]);
+  else if (strcmp(name, "glStencilOp") == 0) glStencilOp((GLenum)a[0], (GLenum)a[1], (GLenum)a[2]);
+  else if (strcmp(name, "glColorMaterial") == 0) glColorMaterial((GLenum)a[0], (GLenum)a[1]);
   else if (strcmp(name, "glHint") == 0) glHint((GLenum)a[0], (GLenum)a[1]);
-  else if (strcmp(name, "glScissor") == 0) glScissor(
-      RosetteScaleCoordinate((GLint)a[0], g_rosette_drawable_scale,
-                            g_rosette_drawable_offset_x),
-      RosetteScaleCoordinate((GLint)a[1], g_rosette_drawable_scale,
-                            g_rosette_drawable_offset_y),
-      RosetteScaleExtent((GLsizei)a[2], g_rosette_drawable_scale),
-      RosetteScaleExtent((GLsizei)a[3], g_rosette_drawable_scale));
-  else if (strcmp(name, "glViewport") == 0) glViewport(
-      RosetteScaleCoordinate((GLint)a[0], g_rosette_drawable_scale,
-                            g_rosette_drawable_offset_x),
-      RosetteScaleCoordinate((GLint)a[1], g_rosette_drawable_scale,
-                            g_rosette_drawable_offset_y),
-      RosetteScaleExtent((GLsizei)a[2], g_rosette_drawable_scale),
-      RosetteScaleExtent((GLsizei)a[3], g_rosette_drawable_scale));
-  else if (strcmp(name, "glCullFace") == 0) glCullFace((GLenum)a[0]);
+  else if (strcmp(name, "glScissor") == 0 ||
+           strcmp(name, "glViewport") == 0) {
+    const GLint x = (GLint)a[0], y = (GLint)a[1];
+    const GLsizei width = (GLsizei)a[2], height = (GLsizei)a[3];
+    const GLint scaled_x = RosetteScaleCoordinate(
+        x, g_rosette_drawable_scale, g_rosette_drawable_offset_x);
+    const GLint scaled_y = RosetteScaleCoordinate(
+        y, g_rosette_drawable_scale, g_rosette_drawable_offset_y);
+    const GLsizei scaled_width =
+        RosetteScaleExtent(width, g_rosette_drawable_scale);
+    const GLsizei scaled_height =
+        RosetteScaleExtent(height, g_rosette_drawable_scale);
+    const int is_scissor = strcmp(name, "glScissor") == 0;
+    if (is_scissor)
+      glScissor(scaled_x, scaled_y, scaled_width, scaled_height);
+    else
+      glViewport(scaled_x, scaled_y, scaled_width, scaled_height);
+    RosetteTraceRect(name, x, y, width, height, scaled_x, scaled_y,
+                     scaled_width, scaled_height,
+                     g_rosette_drawable_scale, g_rosette_drawable_offset_x,
+                     g_rosette_drawable_offset_y);
+  }
+  else if (strcmp(name, "glDrawArrays") == 0) {
+    const GLint first = (GLint)a[1];
+    const GLsizei count = (GLsizei)a[2];
+    if (first < 0 || count < 0 || count > 16 * 1024 * 1024) return 0;
+    glDrawArrays((GLenum)a[0], first, count);
+    if (RosetteGlTraceEnabled() && g_rosette_draw_trace_count < 128u) {
+      ++g_rosette_draw_trace_count;
+      fprintf(stderr, "PE32_GL: glDrawArrays list=%u mode=0x%X first=%d count=%d\n",
+              g_rosette_compiling_list, (GLenum)a[0], first, count);
+    }
+  } else if (strcmp(name, "glDrawElements") == 0) {
+    const GLsizei count = (GLsizei)a[1];
+    const GLenum type = (GLenum)a[2];
+    size_t index_bytes = 0;
+    if (type == GL_UNSIGNED_BYTE) index_bytes = sizeof(GLubyte);
+    else if (type == GL_UNSIGNED_SHORT) index_bytes = sizeof(GLushort);
+    else if (type == GL_UNSIGNED_INT) index_bytes = sizeof(GLuint);
+    if (count < 0 || count > 16 * 1024 * 1024 || index_bytes == 0 ||
+        (size_t)count > SIZE_MAX / index_bytes) return 0;
+    const void *indices = RosetteGuestPointer(memory, memory_size, guest_base,
+        a[3], (size_t)count * index_bytes);
+    if (!indices && count != 0) return 0;
+    glDrawElements((GLenum)a[0], count, type, indices);
+    if (RosetteGlTraceEnabled() && g_rosette_draw_trace_count < 128u) {
+      ++g_rosette_draw_trace_count;
+      fprintf(stderr, "PE32_GL: glDrawElements list=%u mode=0x%X count=%d type=0x%X indices=0x%llX\n",
+              g_rosette_compiling_list, (GLenum)a[0], count, type,
+              (unsigned long long)a[3]);
+    }
+  } else if (strcmp(name, "glEnableClientState") == 0) glEnableClientState((GLenum)a[0]);
+  else if (strcmp(name, "glDisableClientState") == 0) glDisableClientState((GLenum)a[0]);
+  else if (strcmp(name, "glVertexPointer") == 0 || strcmp(name, "glColorPointer") == 0 ||
+           strcmp(name, "glTexCoordPointer") == 0 || strcmp(name, "glNormalPointer") == 0 ||
+           strcmp(name, "glIndexPointer") == 0 || strcmp(name, "glEdgeFlagPointer") == 0) {
+    const int is_vertex_color_texcoord = strcmp(name, "glVertexPointer") == 0 ||
+        strcmp(name, "glColorPointer") == 0 || strcmp(name, "glTexCoordPointer") == 0;
+    const int is_edge_flag = strcmp(name, "glEdgeFlagPointer") == 0;
+    const uint64_t pointer_address = a[is_vertex_color_texcoord ? 3u : (is_edge_flag ? 1u : 2u)];
+    const void *pointer = pointer_address == 0 ? NULL :
+        RosetteGuestPointer(memory, memory_size, guest_base, pointer_address, 1u);
+    if (pointer_address != 0 && pointer == NULL) return 0;
+    if (strcmp(name, "glVertexPointer") == 0) glVertexPointer((GLint)a[0], (GLenum)a[1], (GLsizei)a[2], pointer);
+    else if (strcmp(name, "glColorPointer") == 0) glColorPointer((GLint)a[0], (GLenum)a[1], (GLsizei)a[2], pointer);
+    else if (strcmp(name, "glTexCoordPointer") == 0) glTexCoordPointer((GLint)a[0], (GLenum)a[1], (GLsizei)a[2], pointer);
+    else if (strcmp(name, "glNormalPointer") == 0) glNormalPointer((GLenum)a[0], (GLsizei)a[1], pointer);
+    else if (strcmp(name, "glIndexPointer") == 0) glIndexPointer((GLenum)a[0], (GLsizei)a[1], pointer);
+    else glEdgeFlagPointer((GLsizei)a[0], pointer);
+  } else if (strcmp(name, "glInterleavedArrays") == 0) {
+    const void *pointer = a[2] == 0 ? NULL : RosetteGuestPointer(memory, memory_size, guest_base, a[2], 1u);
+    if (a[2] != 0 && pointer == NULL) return 0;
+    glInterleavedArrays((GLenum)a[0], (GLsizei)a[1], pointer);
+  } else if (strcmp(name, "glLockArraysEXT") == 0) {
+    if ((GLint)a[0] < 0 || (GLsizei)a[1] < 0) return 0;
+  } else if (strcmp(name, "glUnlockArraysEXT") == 0) {
+    // The compatibility profile has no lock-arrays operation; its client
+    // arrays remain live until the matching draw, so this hint is harmless.
+  } else if (strcmp(name, "glCullFace") == 0) glCullFace((GLenum)a[0]);
   else if (strcmp(name, "glFrontFace") == 0) glFrontFace((GLenum)a[0]);
   else if (strcmp(name, "glLightModelfv") == 0) {
     const GLenum pname = (GLenum)a[0];
@@ -807,17 +1062,200 @@ uint64_t rosette_macho_legacy_gl_dispatch(
     const size_t count = RosetteLightParameterCount(pname);
     const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLfloat));
     if (!v) return 0; glLightfv((GLenum)a[0], pname, v);
+  } else if (strcmp(name, "glLightf") == 0) glLightf((GLenum)a[0], (GLenum)a[1], RosetteFloat32(a, 2));
+  else if (strcmp(name, "glLighti") == 0) glLighti((GLenum)a[0], (GLenum)a[1], (GLint)a[2]);
+  else if (strcmp(name, "glLightModelf") == 0) glLightModelf((GLenum)a[0], RosetteFloat32(a, 1));
+  else if (strcmp(name, "glLightModeliv") == 0) {
+    const size_t count = (GLenum)a[0] == GL_LIGHT_MODEL_AMBIENT ? 4u : 1u;
+    const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], count * sizeof(GLint));
+    if (!v) return 0; glLightModeliv((GLenum)a[0], v);
+  } else if (strcmp(name, "glFogf") == 0) glFogf((GLenum)a[0], RosetteFloat32(a, 1));
+  else if (strcmp(name, "glFogi") == 0) glFogi((GLenum)a[0], (GLint)a[1]);
+  else if (strcmp(name, "glFogfv") == 0 || strcmp(name, "glFogiv") == 0) {
+    const size_t count = (GLenum)a[0] == GL_FOG_COLOR ? 4u : 1u;
+    if (strcmp(name, "glFogfv") == 0) {
+      const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], count * sizeof(GLfloat));
+      if (!v) return 0; glFogfv((GLenum)a[0], v);
+    } else {
+      const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], count * sizeof(GLint));
+      if (!v) return 0; glFogiv((GLenum)a[0], v);
+    }
+  } else if (strcmp(name, "glMaterialf") == 0) glMaterialf((GLenum)a[0], (GLenum)a[1], RosetteFloat32(a, 2));
+  else if (strcmp(name, "glMateriali") == 0) glMateriali((GLenum)a[0], (GLenum)a[1], (GLint)a[2]);
+  else if (strcmp(name, "glMaterialfv") == 0 || strcmp(name, "glMaterialiv") == 0) {
+    const GLenum pname = (GLenum)a[1];
+    const size_t count = pname == GL_AMBIENT || pname == GL_DIFFUSE ||
+        pname == GL_SPECULAR || pname == GL_EMISSION ||
+        pname == GL_AMBIENT_AND_DIFFUSE ? 4u : 1u;
+    if (strcmp(name, "glMaterialfv") == 0) {
+      const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLfloat));
+      if (!v) return 0; glMaterialfv((GLenum)a[0], pname, v);
+    } else {
+      const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLint));
+      if (!v) return 0; glMaterialiv((GLenum)a[0], pname, v);
+    }
+  } else if (strcmp(name, "glLightf") == 0) glLightf((GLenum)a[0], (GLenum)a[1], RosetteFloat32(a, 2));
+  else if (strcmp(name, "glLighti") == 0) glLighti((GLenum)a[0], (GLenum)a[1], (GLint)a[2]);
+  else if (strcmp(name, "glLightModelf") == 0) glLightModelf((GLenum)a[0], RosetteFloat32(a, 1));
+  else if (strcmp(name, "glLightModeliv") == 0) {
+    const size_t count = (GLenum)a[0] == GL_LIGHT_MODEL_AMBIENT ? 4u : 1u;
+    const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], count * sizeof(GLint));
+    if (!v) return 0; glLightModeliv((GLenum)a[0], v);
+  } else if (strcmp(name, "glFogf") == 0) glFogf((GLenum)a[0], RosetteFloat32(a, 1));
+  else if (strcmp(name, "glFogi") == 0) glFogi((GLenum)a[0], (GLint)a[1]);
+  else if (strcmp(name, "glFogfv") == 0 || strcmp(name, "glFogiv") == 0) {
+    const size_t count = (GLenum)a[0] == GL_FOG_COLOR ? 4u : 1u;
+    if (strcmp(name, "glFogfv") == 0) {
+      const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], count * sizeof(GLfloat));
+      if (!v) return 0; glFogfv((GLenum)a[0], v);
+    } else {
+      const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], count * sizeof(GLint));
+      if (!v) return 0; glFogiv((GLenum)a[0], v);
+    }
+  } else if (strcmp(name, "glMaterialf") == 0) glMaterialf((GLenum)a[0], (GLenum)a[1], RosetteFloat32(a, 2));
+  else if (strcmp(name, "glMateriali") == 0) glMateriali((GLenum)a[0], (GLenum)a[1], (GLint)a[2]);
+  else if (strcmp(name, "glMaterialfv") == 0 || strcmp(name, "glMaterialiv") == 0) {
+    const GLenum pname = (GLenum)a[1];
+    const size_t count = pname == GL_AMBIENT || pname == GL_DIFFUSE ||
+        pname == GL_SPECULAR || pname == GL_EMISSION ||
+        pname == GL_AMBIENT_AND_DIFFUSE ? 4u : 1u;
+    if (strcmp(name, "glMaterialfv") == 0) {
+      const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLfloat));
+      if (!v) return 0; glMaterialfv((GLenum)a[0], pname, v);
+    } else {
+      const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLint));
+      if (!v) return 0; glMaterialiv((GLenum)a[0], pname, v);
+    }
+  } else if (strcmp(name, "glTexGend") == 0) {
+    glTexGend((GLenum)a[0], (GLenum)a[1], RosetteFloat64(a, 2));
+  } else if (strcmp(name, "glTexGenf") == 0) {
+    glTexGenf((GLenum)a[0], (GLenum)a[1], RosetteFloat32(a, 2));
+  } else if (strcmp(name, "glTexGeni") == 0) {
+    glTexGeni((GLenum)a[0], (GLenum)a[1], (GLint)a[2]);
+  } else if (strcmp(name, "glTexGendv") == 0 || strcmp(name, "glTexGenfv") == 0 ||
+             strcmp(name, "glTexGeniv") == 0) {
+    const GLenum coord = (GLenum)a[0], pname = (GLenum)a[1];
+    const size_t count = RosetteTexGenParameterCount(pname);
+    if (strcmp(name, "glTexGendv") == 0) {
+      const GLdouble *v = RosetteGuestPointer(memory, memory_size, guest_base,
+                                              a[2], count * sizeof(GLdouble));
+      if (!v) return 0;
+      glTexGendv(coord, pname, v);
+    } else if (strcmp(name, "glTexGenfv") == 0) {
+      const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base,
+                                             a[2], count * sizeof(GLfloat));
+      if (!v) return 0;
+      glTexGenfv(coord, pname, v);
+    } else {
+      const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base,
+                                           a[2], count * sizeof(GLint));
+      if (!v) return 0;
+      glTexGeniv(coord, pname, v);
+    }
   } else if (strcmp(name, "glTexEnvi") == 0) glTexEnvi((GLenum)a[0], (GLenum)a[1], (GLint)a[2]);
+  else if (strcmp(name, "glTexEnvf") == 0) glTexEnvf((GLenum)a[0], (GLenum)a[1], RosetteFloat32(a, 2));
+  else if (strcmp(name, "glTexEnvfv") == 0 || strcmp(name, "glTexEnviv") == 0) {
+    const size_t count = RosetteTextureEnvironmentParameterCount((GLenum)a[1]);
+    if (strcmp(name, "glTexEnvfv") == 0) {
+      const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLfloat));
+      if (!v) return 0; glTexEnvfv((GLenum)a[0], (GLenum)a[1], v);
+    } else {
+      const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLint));
+      if (!v) return 0; glTexEnviv((GLenum)a[0], (GLenum)a[1], v);
+    }
+  }
+  else if (strcmp(name, "glTexEnvf") == 0) glTexEnvf((GLenum)a[0], (GLenum)a[1], RosetteFloat32(a, 2));
+  else if (strcmp(name, "glTexEnvfv") == 0 || strcmp(name, "glTexEnviv") == 0) {
+    const size_t count = RosetteTextureEnvironmentParameterCount((GLenum)a[1]);
+    if (strcmp(name, "glTexEnvfv") == 0) {
+      const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLfloat));
+      if (!v) return 0; glTexEnvfv((GLenum)a[0], (GLenum)a[1], v);
+    } else {
+      const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLint));
+      if (!v) return 0; glTexEnviv((GLenum)a[0], (GLenum)a[1], v);
+    }
+  }
   else if (strcmp(name, "glGetTexEnviv") == 0) {
     const size_t count = RosetteTextureEnvironmentParameterCount((GLenum)a[1]);
     GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLint));
     if (!v) return 0; glGetTexEnviv((GLenum)a[0], (GLenum)a[1], v);
-  } else if (strcmp(name, "glGenTextures") == 0 || strcmp(name, "glDeleteTextures") == 0) {
+  } else if (strcmp(name, "glGenFramebuffersEXT") == 0 ||
+             strcmp(name, "glDeleteFramebuffersEXT") == 0 ||
+             strcmp(name, "glGenRenderbuffersEXT") == 0 ||
+             strcmp(name, "glDeleteRenderbuffersEXT") == 0) {
+    const GLsizei count = (GLsizei)a[0];
+    if (count < 0 || count > 4096) return 0;
+    const int framebuffer = strstr(name, "Framebuffer") != NULL;
+    const int generate = strncmp(name + 2, "Gen", 3) == 0;
+    GLuint *objects = RosetteGuestPointer(
+        memory, memory_size, guest_base, a[1],
+        (size_t)count * sizeof(GLuint));
+    if (objects == NULL && count != 0) return 0;
+    if (framebuffer) {
+      if (generate) glGenFramebuffersEXT(count, objects);
+      else glDeleteFramebuffersEXT(count, objects);
+    } else {
+      if (generate) glGenRenderbuffersEXT(count, objects);
+      else glDeleteRenderbuffersEXT(count, objects);
+    }
+  } else if (strcmp(name, "glBindFramebufferEXT") == 0) {
+    glBindFramebufferEXT((GLenum)a[0], (GLuint)a[1]);
+  } else if (strcmp(name, "glBindRenderbufferEXT") == 0) {
+    glBindRenderbufferEXT((GLenum)a[0], (GLuint)a[1]);
+  } else if (strcmp(name, "glRenderbufferStorageEXT") == 0) {
+    const GLsizei width = (GLsizei)a[2], height = (GLsizei)a[3];
+    if (width < 0 || height < 0 || width > 16384 || height > 16384) return 0;
+    glRenderbufferStorageEXT((GLenum)a[0], (GLenum)a[1], width, height);
+  } else if (strcmp(name, "glRenderbufferStorageMultisampleEXT") == 0) {
+    const GLsizei samples = (GLsizei)a[1];
+    const GLsizei width = (GLsizei)a[3], height = (GLsizei)a[4];
+    if (samples < 0 || samples > 64 || width < 0 || height < 0 ||
+        width > 16384 || height > 16384) return 0;
+    glRenderbufferStorageMultisampleEXT(
+        (GLenum)a[0], samples, (GLenum)a[2], width, height);
+  } else if (strcmp(name, "glFramebufferRenderbufferEXT") == 0) {
+    glFramebufferRenderbufferEXT((GLenum)a[0], (GLenum)a[1],
+                                 (GLenum)a[2], (GLuint)a[3]);
+  } else if (strcmp(name, "glFramebufferTexture1DEXT") == 0) {
+    glFramebufferTexture1DEXT((GLenum)a[0], (GLenum)a[1], (GLenum)a[2],
+                              (GLuint)a[3], (GLint)a[4]);
+  } else if (strcmp(name, "glFramebufferTexture2DEXT") == 0) {
+    glFramebufferTexture2DEXT((GLenum)a[0], (GLenum)a[1], (GLenum)a[2],
+                              (GLuint)a[3], (GLint)a[4]);
+  } else if (strcmp(name, "glFramebufferTexture3DEXT") == 0) {
+    glFramebufferTexture3DEXT((GLenum)a[0], (GLenum)a[1], (GLenum)a[2],
+                              (GLuint)a[3], (GLint)a[4], (GLint)a[5]);
+  } else if (strcmp(name, "glCheckFramebufferStatusEXT") == 0) {
+    return glCheckFramebufferStatusEXT((GLenum)a[0]);
+  } else if (strcmp(name, "glGetFramebufferAttachmentParameterivEXT") == 0) {
+    GLint *value = RosetteGuestPointer(memory, memory_size, guest_base, a[3],
+                                        sizeof(GLint));
+    if (value == NULL) return 0;
+    glGetFramebufferAttachmentParameterivEXT((GLenum)a[0], (GLenum)a[1],
+                                               (GLenum)a[2], value);
+  } else if (strcmp(name, "glGetRenderbufferParameterivEXT") == 0) {
+    GLint *value = RosetteGuestPointer(memory, memory_size, guest_base, a[2],
+                                        sizeof(GLint));
+    if (value == NULL) return 0;
+    glGetRenderbufferParameterivEXT((GLenum)a[0], (GLenum)a[1], value);
+  } else if (strcmp(name, "glGenerateMipmapEXT") == 0) {
+    glGenerateMipmapEXT((GLenum)a[0]);
+  } else if (strcmp(name, "glIsFramebufferEXT") == 0) {
+    return glIsFramebufferEXT((GLuint)a[0]);
+  } else if (strcmp(name, "glIsRenderbufferEXT") == 0) {
+    return glIsRenderbufferEXT((GLuint)a[0]);
+  } else if (strcmp(name, "glBlitFramebufferEXT") == 0) {
+    glBlitFramebufferEXT((GLint)a[0], (GLint)a[1], (GLint)a[2],
+                         (GLint)a[3], (GLint)a[4], (GLint)a[5],
+                         (GLint)a[6], (GLint)a[7], (GLbitfield)a[8],
+                         (GLenum)a[9]);
+  } else if (strcmp(name, "glGenTextures") == 0 || strcmp(name, "glDeleteTextures") == 0 ||
+             strcmp(name, "glGenTexturesEXT") == 0 || strcmp(name, "glDeleteTexturesEXT") == 0) {
     const GLsizei count = (GLsizei)a[0];
     if (count < 0 || count > 4096) return 0;
     GLuint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], (size_t)count * sizeof(GLuint));
     if (!v && count != 0) return 0;
-    if (name[2] == 'G') {
+    if (strncmp(name + 2, "Gen", 3) == 0) {
       glGenTextures(count, v);
       if (RosetteGlTraceEnabled() && g_rosette_gen_trace_count < 64u) {
         ++g_rosette_gen_trace_count;
@@ -834,7 +1272,7 @@ uint64_t rosette_macho_legacy_gl_dispatch(
         RosetteForgetTexture(v[i]);
       }
     }
-  } else if (strcmp(name, "glBindTexture") == 0) {
+  } else if (strcmp(name, "glBindTexture") == 0 || strcmp(name, "glBindTextureEXT") == 0) {
     const GLenum target = (GLenum)a[0];
     const GLuint texture = (GLuint)a[1];
     glBindTexture(target, texture);
@@ -975,6 +1413,25 @@ uint64_t rosette_macho_legacy_gl_dispatch(
       RosetteForgetIndexedLevel(state, level);
       glTexImage2D(target, level, internal, width, height, border, format, type, pixels);
     }
+  } else if (strcmp(name, "glTexParameterf") == 0) glTexParameterf((GLenum)a[0], (GLenum)a[1], RosetteFloat32(a, 2));
+  else if (strcmp(name, "glTexParameterfv") == 0 || strcmp(name, "glTexParameteriv") == 0) {
+    const size_t count = (GLenum)a[1] == GL_TEXTURE_BORDER_COLOR ? 4u : 1u;
+    if (strcmp(name, "glTexParameterfv") == 0) {
+      const GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLfloat));
+      if (!v) return 0; glTexParameterfv((GLenum)a[0], (GLenum)a[1], v);
+    } else {
+      const GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLint));
+      if (!v) return 0; glTexParameteriv((GLenum)a[0], (GLenum)a[1], v);
+    }
+  } else if (strcmp(name, "glGetTexParameterfv") == 0 || strcmp(name, "glGetTexParameteriv") == 0) {
+    const size_t count = (GLenum)a[1] == GL_TEXTURE_BORDER_COLOR ? 4u : 1u;
+    if (strcmp(name, "glGetTexParameterfv") == 0) {
+      GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLfloat));
+      if (!v) return 0; glGetTexParameterfv((GLenum)a[0], (GLenum)a[1], v);
+    } else {
+      GLint *v = RosetteGuestPointer(memory, memory_size, guest_base, a[2], count * sizeof(GLint));
+      if (!v) return 0; glGetTexParameteriv((GLenum)a[0], (GLenum)a[1], v);
+    }
   } else if (strcmp(name, "glTexParameteri") == 0) {
     glTexParameteri((GLenum)a[0], (GLenum)a[1], (GLint)a[2]);
     if (RosetteGlTraceEnabled() && g_rosette_parameter_trace_count < 64u) {
@@ -993,6 +1450,22 @@ uint64_t rosette_macho_legacy_gl_dispatch(
   else if (strcmp(name, "glClear") == 0) glClear((GLbitfield)a[0]);
   else if (strcmp(name, "glFlush") == 0) glFlush();
   else if (strcmp(name, "glFinish") == 0) glFinish();
+  else if (strcmp(name, "glGetError") == 0) return glGetError();
+  else if (strcmp(name, "glGetBooleanv") == 0 || strcmp(name, "glGetFloatv") == 0 ||
+           strcmp(name, "glGetDoublev") == 0) {
+    const GLenum pname = (GLenum)a[0];
+    const size_t count = RosetteGetVectorLength(pname);
+    if (strcmp(name, "glGetBooleanv") == 0) {
+      GLboolean *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], count * sizeof(GLboolean));
+      if (!v) return 0; glGetBooleanv(pname, v);
+    } else if (strcmp(name, "glGetFloatv") == 0) {
+      GLfloat *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], count * sizeof(GLfloat));
+      if (!v) return 0; glGetFloatv(pname, v);
+    } else {
+      GLdouble *v = RosetteGuestPointer(memory, memory_size, guest_base, a[1], count * sizeof(GLdouble));
+      if (!v) return 0; glGetDoublev(pname, v);
+    }
+  }
   else if (strcmp(name, "glGetString") == 0) return RosetteCopyGlString((GLenum)a[0], memory, memory_size, guest_base, a[1]);
   else if (strcmp(name, "glGetIntegerv") == 0) {
     const GLenum pname = (GLenum)a[0];
@@ -1175,6 +1648,14 @@ uint64_t rosette_macho_legacy_gl_dispatch(
       case 0x80DDu: *value = 8; break; // ALPHA_SIZE
       default: *value = 0; break;
     }
-  } else return 0;
+  } else {
+    if (g_rosette_unhandled_gl_count < 64u) {
+      ++g_rosette_unhandled_gl_count;
+      fprintf(stderr,
+              "MACHO_I386_GL: unsupported compatibility entrypoint name=%s count=%u\n",
+              name, g_rosette_unhandled_gl_count);
+    }
+    return 0;
+  }
   return 1;
 }

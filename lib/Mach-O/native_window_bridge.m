@@ -3,23 +3,31 @@
 #import "native_window_toolbar.h"
 
 #import <AppKit/AppKit.h>
+#import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CATextLayer.h>
 #import <QuartzCore/CATransaction.h>
+#import <OpenGL/gl.h>
 #import <dispatch/dispatch.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 
 static void RosetteMachOUpdateMetalDrawable(void);
 static void RosetteMachOActivateWindowForInput(void);
 static void RosetteMachOUpdateFPSHUDTextOnMainThread(void);
+static void RosetteMachOQueuePE32MouseEvent(NSEvent *event);
 static _Atomic BOOL g_native_window_user_closed = ATOMIC_VAR_INIT(false);
 
 @interface RosetteMachOMetalView : NSView <CALayerDelegate>
@@ -69,6 +77,24 @@ static void RosetteMachOApplyKeyboardEvent(NSEvent *event, BOOL down);
     // makes the result independent of which content view is first responder.
     return;
   }
+  if (event.window == self) {
+    switch (event.type) {
+    case NSEventTypeMouseMoved:
+    case NSEventTypeLeftMouseDown:
+    case NSEventTypeLeftMouseUp:
+    case NSEventTypeLeftMouseDragged:
+    case NSEventTypeRightMouseDown:
+    case NSEventTypeRightMouseUp:
+    case NSEventTypeRightMouseDragged:
+    case NSEventTypeOtherMouseDown:
+    case NSEventTypeOtherMouseUp:
+    case NSEventTypeOtherMouseDragged:
+      RosetteMachOQueuePE32MouseEvent(event);
+      break;
+    default:
+      break;
+    }
+  }
   [super sendEvent:event];
 }
 
@@ -115,6 +141,7 @@ static NSApplication *g_application;
 static NSWindow *g_window;
 static RosetteMachOMetalView *g_view;
 static CAMetalLayer *g_metal_layer;
+static CALayer *g_pe32_gdi_surface_layer;
 // Legacy PE32/OpenGL guests may temporarily present through a compatibility
 // context. Keep this view separate from the Metal view so WGL can opt into it
 // without changing the Xenia/MoltenVK surface or drawable ownership.
@@ -139,6 +166,16 @@ static uint32_t g_height = 720;
 // scale or a Vulkan swapchain extent must never resize this window.
 static const uint32_t kRosetteLockedWindowWidth = 1280u;
 static const uint32_t kRosetteLockedWindowHeight = 720u;
+// Small PE32 GDI programs should use a compact host window. Keep enough room
+// for Rosette's toolbar and FPS HUD while staying close to common dialog
+// aspect ratios. Vulkan/Xenia keeps the fixed 1280x720 contract below.
+static const uint32_t kRosetteGDIWindowMinWidth = 480u;
+static const uint32_t kRosetteGDIWindowMinHeight = 360u;
+static BOOL g_pe32_gdi_content_size_active;
+static uint32_t g_pe32_gdi_content_width;
+static uint32_t g_pe32_gdi_content_height;
+static uint32_t g_pe32_gdi_source_width;
+static uint32_t g_pe32_gdi_source_height;
 static uint32_t g_events_pumped;
 static BOOL g_fullscreen;
 static BOOL g_reported_off_main_thread;
@@ -217,6 +254,341 @@ static uint16_t g_keyboard_reported_buttons;
 static uint8_t g_keyboard_reported_triggers[2];
 static int16_t g_keyboard_reported_axes[4];
 
+// Guest GDI windows are composited into one AppKit view. Keep mouse events in
+// this small host queue until the PE32 message pump converts them to guest
+// WM_MOUSE* messages; no AppKit object crosses into the emulator thread.
+static pthread_mutex_t g_pe32_mouse_lock = PTHREAD_MUTEX_INITIALIZER;
+static const size_t kRosettePE32MouseEventQueueCapacity = 256u;
+static RosetteMachOHostMouseEvent g_pe32_mouse_event_queue[256];
+static size_t g_pe32_mouse_event_head;
+static size_t g_pe32_mouse_event_count;
+static uint32_t g_pe32_mouse_buttons;
+static uint32_t g_pe32_mouse_trace_count;
+static _Atomic BOOL g_pe32_automation_thread_started = ATOMIC_VAR_INIT(false);
+
+static BOOL RosetteMachOMapPE32MousePoint(NSEvent *event, BOOL allow_outside,
+                                          int32_t *x_out, int32_t *y_out,
+                                          BOOL *inside_out) {
+  if (!g_pe32_gdi_content_size_active || !g_view || !g_metal_layer ||
+      !g_pe32_gdi_source_width || !g_pe32_gdi_source_height || !x_out ||
+      !y_out) {
+    return NO;
+  }
+
+  const CGRect bounds = g_metal_layer.bounds;
+  const CGFloat bounds_width = CGRectGetWidth(bounds);
+  const CGFloat bounds_height = CGRectGetHeight(bounds);
+  if (!(bounds_width > 0.0) || !(bounds_height > 0.0)) return NO;
+  const CGFloat scale = MIN(bounds_width / g_pe32_gdi_source_width,
+                            bounds_height / g_pe32_gdi_source_height);
+  if (!(scale > 0.0) || !isfinite(scale)) return NO;
+  const CGFloat image_width = g_pe32_gdi_source_width * scale;
+  const CGFloat image_height = g_pe32_gdi_source_height * scale;
+  const CGFloat image_left = CGRectGetMinX(bounds) +
+                             (bounds_width - image_width) * 0.5;
+  const CGFloat image_top = CGRectGetMinY(bounds) +
+                            (bounds_height - image_height) * 0.5;
+  const NSPoint view_point =
+      [g_view convertPoint:event.locationInWindow fromView:nil];
+  const CGFloat local_x = view_point.x - image_left;
+  const CGFloat local_y = CGRectGetMaxY(bounds) - view_point.y - image_top;
+  const BOOL inside = local_x >= 0.0 && local_y >= 0.0 &&
+                      local_x < image_width && local_y < image_height;
+  if (inside_out) *inside_out = inside;
+  if (!inside && !allow_outside) return NO;
+
+  const CGFloat source_x = floor(local_x / scale);
+  const CGFloat source_y = floor(local_y / scale);
+  const CGFloat int_min = (CGFloat)INT32_MIN;
+  const CGFloat int_max = (CGFloat)INT32_MAX;
+  *x_out = (int32_t)MAX(int_min, MIN(int_max, source_x));
+  *y_out = (int32_t)MAX(int_min, MIN(int_max, source_y));
+  return YES;
+}
+
+static void RosetteMachOQueuePE32MouseEvent(NSEvent *event) {
+  uint32_t kind = 0;
+  uint32_t button_mask = 0;
+  BOOL is_down = NO;
+  BOOL is_up = NO;
+  switch (event.type) {
+  case NSEventTypeMouseMoved:
+    kind = 0;
+    break;
+  case NSEventTypeLeftMouseDown:
+    kind = 1;
+    button_mask = 0x0001u; // MK_LBUTTON
+    is_down = YES;
+    break;
+  case NSEventTypeLeftMouseUp:
+    kind = 2;
+    button_mask = 0x0001u;
+    is_up = YES;
+    break;
+  case NSEventTypeLeftMouseDragged:
+    kind = 0;
+    break;
+  case NSEventTypeRightMouseDown:
+    kind = 3;
+    button_mask = 0x0002u; // MK_RBUTTON
+    is_down = YES;
+    break;
+  case NSEventTypeRightMouseUp:
+    kind = 4;
+    button_mask = 0x0002u;
+    is_up = YES;
+    break;
+  case NSEventTypeRightMouseDragged:
+    kind = 0;
+    break;
+  case NSEventTypeOtherMouseDown:
+  case NSEventTypeOtherMouseUp:
+  case NSEventTypeOtherMouseDragged:
+    if (event.buttonNumber != 2) return;
+    kind = event.type == NSEventTypeOtherMouseDown ? 5u
+           : event.type == NSEventTypeOtherMouseUp ? 6u
+                                                   : 0u;
+    button_mask = 0x0010u; // MK_MBUTTON
+    is_down = event.type == NSEventTypeOtherMouseDown;
+    is_up = event.type == NSEventTypeOtherMouseUp;
+    break;
+  default:
+    return;
+  }
+
+  pthread_mutex_lock(&g_pe32_mouse_lock);
+  const BOOL had_button_down = (g_pe32_mouse_buttons & button_mask) != 0;
+  const BOOL any_button_down = g_pe32_mouse_buttons != 0;
+  pthread_mutex_unlock(&g_pe32_mouse_lock);
+  const BOOL allow_outside = (is_up && had_button_down) ||
+                             (kind == 0 && any_button_down);
+  int32_t x = 0;
+  int32_t y = 0;
+  BOOL inside = NO;
+  if (!RosetteMachOMapPE32MousePoint(event, allow_outside, &x, &y, &inside)) {
+    return;
+  }
+
+  uint32_t buttons = 0;
+  if (event.modifierFlags & NSEventModifierFlagShift) buttons |= 0x0004u; // MK_SHIFT
+  if (event.modifierFlags & NSEventModifierFlagControl) buttons |= 0x0008u; // MK_CONTROL
+  pthread_mutex_lock(&g_pe32_mouse_lock);
+  if (is_down) g_pe32_mouse_buttons |= button_mask;
+  if (is_up) g_pe32_mouse_buttons &= ~button_mask;
+  buttons |= g_pe32_mouse_buttons;
+
+  if (g_pe32_mouse_event_count == kRosettePE32MouseEventQueueCapacity) {
+    if (kind == 0) {
+      // Mouse motion is expendable under load; transitions are not.
+      pthread_mutex_unlock(&g_pe32_mouse_lock);
+      return;
+    }
+    size_t remove_offset = g_pe32_mouse_event_count;
+    for (size_t offset = 0; offset < g_pe32_mouse_event_count; ++offset) {
+      const size_t candidate =
+          (g_pe32_mouse_event_head + offset) % kRosettePE32MouseEventQueueCapacity;
+      if (g_pe32_mouse_event_queue[candidate].kind == 0u) {
+        remove_offset = offset;
+        break;
+      }
+    }
+    if (remove_offset == g_pe32_mouse_event_count) remove_offset = 0;
+    for (size_t offset = remove_offset; offset + 1 < g_pe32_mouse_event_count;
+         ++offset) {
+      const size_t destination =
+          (g_pe32_mouse_event_head + offset) % kRosettePE32MouseEventQueueCapacity;
+      const size_t source =
+          (g_pe32_mouse_event_head + offset + 1) % kRosettePE32MouseEventQueueCapacity;
+      g_pe32_mouse_event_queue[destination] = g_pe32_mouse_event_queue[source];
+    }
+    --g_pe32_mouse_event_count;
+  }
+  const size_t tail =
+      (g_pe32_mouse_event_head + g_pe32_mouse_event_count) %
+      kRosettePE32MouseEventQueueCapacity;
+  g_pe32_mouse_event_queue[tail] = (RosetteMachOHostMouseEvent){
+      .x = x,
+      .y = y,
+      .kind = kind,
+      .buttons = buttons,
+  };
+  ++g_pe32_mouse_event_count;
+  const BOOL should_trace = kind != 0u && g_pe32_mouse_trace_count < 64u;
+  if (should_trace) ++g_pe32_mouse_trace_count;
+  pthread_mutex_unlock(&g_pe32_mouse_lock);
+
+  if (should_trace) {
+    fprintf(stderr,
+            "macho-processor: PE32 mouse event kind=%u source=%ux%u point=%d,%d "
+            "inside=%d buttons=0x%X\n",
+            kind, (unsigned)g_pe32_gdi_source_width,
+            (unsigned)g_pe32_gdi_source_height, x, y, inside ? 1 : 0,
+            buttons);
+  }
+}
+
+// A private, opt-in local socket lets a diagnostic client inject guest mouse
+// transitions without moving the macOS pointer or requiring the Rosette window
+// to be frontmost. The socket accepts only normalized guest-surface clicks.
+static void RosetteMachOQueuePE32InjectedMouseEvent(uint32_t kind, int32_t x,
+                                                    int32_t y) {
+  if (kind > 2u) return;
+  const uint32_t button_mask = kind == 0u ? 0u : 0x0001u;
+  pthread_mutex_lock(&g_pe32_mouse_lock);
+  if (kind == 1u) g_pe32_mouse_buttons |= button_mask;
+  if (kind == 2u) g_pe32_mouse_buttons &= ~button_mask;
+  const uint32_t buttons = g_pe32_mouse_buttons;
+  if (g_pe32_mouse_event_count == kRosettePE32MouseEventQueueCapacity) {
+    if (kind == 0u) {
+      pthread_mutex_unlock(&g_pe32_mouse_lock);
+      return;
+    }
+    size_t remove_offset = g_pe32_mouse_event_count;
+    for (size_t offset = 0; offset < g_pe32_mouse_event_count; ++offset) {
+      const size_t candidate =
+          (g_pe32_mouse_event_head + offset) % kRosettePE32MouseEventQueueCapacity;
+      if (g_pe32_mouse_event_queue[candidate].kind == 0u) {
+        remove_offset = offset;
+        break;
+      }
+    }
+    if (remove_offset == g_pe32_mouse_event_count) remove_offset = 0;
+    for (size_t offset = remove_offset; offset + 1 < g_pe32_mouse_event_count;
+         ++offset) {
+      const size_t destination =
+          (g_pe32_mouse_event_head + offset) % kRosettePE32MouseEventQueueCapacity;
+      const size_t source =
+          (g_pe32_mouse_event_head + offset + 1) % kRosettePE32MouseEventQueueCapacity;
+      g_pe32_mouse_event_queue[destination] = g_pe32_mouse_event_queue[source];
+    }
+    --g_pe32_mouse_event_count;
+  }
+  const size_t tail =
+      (g_pe32_mouse_event_head + g_pe32_mouse_event_count) %
+      kRosettePE32MouseEventQueueCapacity;
+  g_pe32_mouse_event_queue[tail] = (RosetteMachOHostMouseEvent){
+      .x = x,
+      .y = y,
+      .kind = kind,
+      .buttons = buttons,
+  };
+  ++g_pe32_mouse_event_count;
+  const BOOL should_trace = kind != 0u && g_pe32_mouse_trace_count < 64u;
+  if (should_trace) ++g_pe32_mouse_trace_count;
+  pthread_mutex_unlock(&g_pe32_mouse_lock);
+
+  if (should_trace) {
+    fprintf(stderr,
+            "macho-processor: PE32 automation event kind=%u source=%ux%u "
+            "point=%d,%d buttons=0x%X\n",
+            kind, (unsigned)g_pe32_gdi_source_width,
+            (unsigned)g_pe32_gdi_source_height, x, y, buttons);
+  }
+}
+
+static void *RosetteMachOPE32AutomationSocketMain(void *context) {
+  const char *path = (const char *)context;
+  if (!path || !path[0] || strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+    fprintf(stderr, "macho-processor: PE32 automation socket path is invalid\n");
+    free(context);
+    return NULL;
+  }
+
+  struct stat existing;
+  if (lstat(path, &existing) == 0) {
+    if (!S_ISSOCK(existing.st_mode) || existing.st_uid != getuid() || unlink(path) != 0) {
+      fprintf(stderr, "macho-processor: PE32 automation socket path is occupied\n");
+      free(context);
+      return NULL;
+    }
+  }
+
+  const int server = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (server < 0) {
+    fprintf(stderr, "macho-processor: PE32 automation socket create failed errno=%d\n", errno);
+    free(context);
+    return NULL;
+  }
+  struct sockaddr_un address;
+  memset(&address, 0, sizeof(address));
+  address.sun_family = AF_UNIX;
+  snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
+  const socklen_t address_length =
+      (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(address.sun_path) + 1u);
+  if (bind(server, (struct sockaddr *)&address, address_length) != 0 ||
+      chmod(path, S_IRUSR | S_IWUSR) != 0 || listen(server, 4) != 0) {
+    fprintf(stderr, "macho-processor: PE32 automation socket setup failed errno=%d\n", errno);
+    close(server);
+    unlink(path);
+    free(context);
+    return NULL;
+  }
+  fprintf(stderr, "macho-processor: PE32 automation socket ready path=%s\n", path);
+
+  for (;;) {
+    const int client = accept(server, NULL, NULL);
+    if (client < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    uid_t peer_uid = (uid_t)-1;
+    gid_t peer_gid = (gid_t)-1;
+    char request[128] = {0};
+    char response[128] = "ERROR invalid request\n";
+    const ssize_t received = read(client, request, sizeof(request) - 1u);
+    double x_fraction = 0.0;
+    double y_fraction = 0.0;
+    if (getpeereid(client, &peer_uid, &peer_gid) == 0 && peer_uid == getuid() &&
+        received > 0 && sscanf(request, "CLICK %lf %lf", &x_fraction, &y_fraction) == 2 &&
+        isfinite(x_fraction) && isfinite(y_fraction) &&
+        x_fraction >= 0.0 && x_fraction <= 1.0 &&
+        y_fraction >= 0.0 && y_fraction <= 1.0 &&
+        g_pe32_gdi_source_width > 0 && g_pe32_gdi_source_height > 0) {
+      const int32_t x = (int32_t)lround(x_fraction * (g_pe32_gdi_source_width - 1u));
+      // Fractions use the same top-left origin as the captured guest surface
+      // and as RosetteMachOMapPE32MousePoint's host-event coordinates.
+      const int32_t y = (int32_t)lround(y_fraction * (g_pe32_gdi_source_height - 1u));
+      RosetteMachOQueuePE32InjectedMouseEvent(0u, x, y);
+      RosetteMachOQueuePE32InjectedMouseEvent(1u, x, y);
+      RosetteMachOQueuePE32InjectedMouseEvent(2u, x, y);
+      snprintf(response, sizeof(response), "QUEUED x=%d y=%d width=%u height=%u\n",
+               x, y, (unsigned)g_pe32_gdi_source_width,
+               (unsigned)g_pe32_gdi_source_height);
+    } else if (received <= 0 || g_pe32_gdi_source_width == 0 || g_pe32_gdi_source_height == 0) {
+      snprintf(response, sizeof(response), "WAIT surface_not_ready\n");
+    } else if (peer_uid != getuid()) {
+      snprintf(response, sizeof(response), "ERROR peer_uid_rejected\n");
+    }
+    (void)write(client, response, strlen(response));
+    close(client);
+  }
+
+  close(server);
+  unlink(path);
+  free(context);
+  return NULL;
+}
+
+static void RosetteMachOStartPE32AutomationSocketIfRequested(void) {
+  const char *requested_path = getenv("ROSETTE_PE32_AUTOMATION_SOCKET");
+  if (!requested_path || !requested_path[0]) return;
+  BOOL expected = false;
+  if (!atomic_compare_exchange_strong_explicit(
+          &g_pe32_automation_thread_started, &expected, true,
+          memory_order_acq_rel, memory_order_acquire)) {
+    return;
+  }
+  char *path = strdup(requested_path);
+  pthread_t thread;
+  if (!path || pthread_create(&thread, NULL, RosetteMachOPE32AutomationSocketMain, path) != 0) {
+    fprintf(stderr, "macho-processor: PE32 automation socket thread start failed\n");
+    free(path);
+    atomic_store_explicit(&g_pe32_automation_thread_started, false, memory_order_release);
+    return;
+  }
+  pthread_detach(thread);
+}
+
 // Keep SDL's transition events separate from the existing XInput snapshot.
 // SDL guests need key-down and key-up edges; the virtual controller consumes
 // held state. Both are populated by the same AppKit event, without translating
@@ -278,7 +650,10 @@ static NSString *RosetteMachOFPSHUDString(void) {
 
 - (void)drawRect:(NSRect)dirtyRect {
   (void)dirtyRect;
-  const NSRect box = NSMakeRect(NSMaxX(self.bounds) - 144.0, 12.0, 132.0, 22.0);
+  const CGFloat hudY = NSHeight(self.bounds) <= 500.0
+                           ? NSMaxY(self.bounds) - 34.0
+                           : 12.0;
+  const NSRect box = NSMakeRect(NSMaxX(self.bounds) - 144.0, hudY, 132.0, 22.0);
   [[NSColor colorWithCalibratedWhite:0.0 alpha:0.58] setFill];
   [[NSBezierPath bezierPathWithRoundedRect:box xRadius:4.0 yRadius:4.0] fill];
   const NSDictionary<NSAttributedStringKey, id> *attributes = @{
@@ -815,16 +1190,28 @@ uint32_t rosette_macho_native_service_main_queue(void) {
 // appear and can stop one.
 static BOOL g_drawable_owned_by_swapchain = NO;
 
+static uint32_t RosetteMachOExpectedContentWidth(void) {
+  return g_pe32_gdi_content_size_active ? g_pe32_gdi_content_width
+                                        : kRosetteLockedWindowWidth;
+}
+
+static uint32_t RosetteMachOExpectedContentHeight(void) {
+  return g_pe32_gdi_content_size_active ? g_pe32_gdi_content_height
+                                        : kRosetteLockedWindowHeight;
+}
+
 static BOOL RosetteMachOContentSizeMatchesLocked(void) {
   if (!g_window) {
     return YES;
   }
+  const uint32_t expected_width = RosetteMachOExpectedContentWidth();
+  const uint32_t expected_height = RosetteMachOExpectedContentHeight();
   const NSRect content_rect =
       [g_window contentRectForFrameRect:g_window.frame];
   return fabs((double)NSWidth(content_rect) -
-                  (double)kRosetteLockedWindowWidth) < 0.5 &&
+                  (double)expected_width) < 0.5 &&
          fabs((double)NSHeight(content_rect) -
-                  (double)kRosetteLockedWindowHeight) < 0.5;
+                  (double)expected_height) < 0.5;
 }
 
 /// Keep the logical window fixed even if an external AppKit action or a stale
@@ -837,41 +1224,54 @@ static void RosetteMachOEnforceLockedWindowSizeOnMainThread(const char *reason) 
     return;
   }
 
+  const uint32_t expected_width = RosetteMachOExpectedContentWidth();
+  const uint32_t expected_height = RosetteMachOExpectedContentHeight();
   const NSRect before =
       [g_window contentRectForFrameRect:g_window.frame];
-  [g_window setContentSize:NSMakeSize((CGFloat)kRosetteLockedWindowWidth,
-                                      (CGFloat)kRosetteLockedWindowHeight)];
+  [g_window setContentSize:NSMakeSize((CGFloat)expected_width,
+                                      (CGFloat)expected_height)];
   if (g_view) {
-    // The content view is deliberately not autoresizable. Set its frame size
-    // after AppKit applies the window content rectangle so a stale backing
-    // layout cannot leave the layer at 1280x722 while the window says 720p.
-    [g_view setFrameSize:NSMakeSize((CGFloat)kRosetteLockedWindowWidth,
-                                   (CGFloat)kRosetteLockedWindowHeight)];
-    [g_view setBoundsSize:NSMakeSize((CGFloat)kRosetteLockedWindowWidth,
-                                     (CGFloat)kRosetteLockedWindowHeight)];
+    // The view is deliberately not autoresizable. Set its frame and bounds
+    // after AppKit applies the selected content contract.
+    [g_view setFrameSize:NSMakeSize((CGFloat)expected_width,
+                                   (CGFloat)expected_height)];
+    [g_view setBoundsSize:NSMakeSize((CGFloat)expected_width,
+                                     (CGFloat)expected_height)];
   }
   const NSRect after =
       [g_window contentRectForFrameRect:g_window.frame];
   const BOOL repaired = RosetteMachOContentSizeMatchesLocked() &&
                         (!g_view ||
                          (fabs((double)NSWidth(g_view.bounds) -
-                               (double)kRosetteLockedWindowWidth) < 0.5 &&
+                               (double)expected_width) < 0.5 &&
                           fabs((double)NSHeight(g_view.bounds) -
-                               (double)kRosetteLockedWindowHeight) < 0.5));
+                               (double)expected_height) < 0.5));
   if (repaired) {
     ++g_window_size_lock_repairs;
   }
-  fprintf(stderr,
-          "macho-processor: WINDOW SIZE LOCK: decision=%s reason=%s "
-          "before=%.0fx%.0f requested=%ux%u after=%.0fx%.0f "
-          "repairs=%llu refusals=%llu fullscreen_refusals=%llu\n",
-          repaired ? "repaired" : "repair_failed", reason ? reason : "unspecified",
-          (double)NSWidth(before), (double)NSHeight(before),
-          (unsigned)kRosetteLockedWindowWidth,
-          (unsigned)kRosetteLockedWindowHeight, (double)NSWidth(after),
-          (double)NSHeight(after), (unsigned long long)g_window_size_lock_repairs,
-          (unsigned long long)g_window_size_lock_refusals,
-          (unsigned long long)g_fullscreen_lock_refusals);
+  if (g_pe32_gdi_content_size_active) {
+    fprintf(stderr,
+            "macho-processor: PE32 GDI CONTENT SIZE: decision=%s reason=%s "
+            "before=%.0fx%.0f expected=%ux%u after=%.0fx%.0f\n",
+            repaired ? "repaired" : "repair_failed",
+            reason ? reason : "unspecified", (double)NSWidth(before),
+            (double)NSHeight(before), (unsigned)expected_width,
+            (unsigned)expected_height, (double)NSWidth(after),
+            (double)NSHeight(after));
+  } else {
+    fprintf(stderr,
+            "macho-processor: WINDOW SIZE LOCK: decision=%s reason=%s "
+            "before=%.0fx%.0f requested=%ux%u after=%.0fx%.0f "
+            "repairs=%llu refusals=%llu fullscreen_refusals=%llu\n",
+            repaired ? "repaired" : "repair_failed",
+            reason ? reason : "unspecified", (double)NSWidth(before),
+            (double)NSHeight(before), (unsigned)expected_width,
+            (unsigned)expected_height, (double)NSWidth(after),
+            (double)NSHeight(after),
+            (unsigned long long)g_window_size_lock_repairs,
+            (unsigned long long)g_window_size_lock_refusals,
+            (unsigned long long)g_fullscreen_lock_refusals);
+  }
 }
 
 static void RosetteMachOUpdateMetalDrawable(void) {
@@ -897,6 +1297,11 @@ static void RosetteMachOUpdateMetalDrawable(void) {
   const uint32_t drawable_height =
       g_drawable_contract_active ? g_drawable_contract_height : bounds_height;
   g_metal_layer.frame = bounds;
+  if (g_pe32_gdi_surface_layer) {
+    g_pe32_gdi_surface_layer.frame = g_metal_layer.bounds;
+    g_pe32_gdi_surface_layer.contentsScale =
+        MAX(g_metal_layer.contentsScale, 1.0);
+  }
   // `drawableSize` is documented as an explicit pixel size, but the
   // CAMetalLayer/AppKit path can re-derive it from bounds*contentsScale while
   // a layer is being attached or its backing properties are changing.  The
@@ -956,8 +1361,12 @@ static void RosetteMachOEnsureFPSHUDOnMainThread(void) {
   [CATransaction setDisableActions:YES];
   g_fps_hud_layer.hidden = !g_fps_hud_visible;
   g_fps_hud_layer.contentsScale = MAX(g_metal_layer.contentsScale, 1.0);
+  const CGRect content_bounds = g_metal_layer.bounds;
+  const CGFloat hud_y = CGRectGetHeight(content_bounds) <= 500.0
+                            ? CGRectGetMaxY(content_bounds) - 34.0
+                            : 12.0;
   g_fps_hud_layer.position = CGPointMake(
-      CGRectGetMaxX(g_metal_layer.bounds) - 12.0, 12.0);
+      CGRectGetMaxX(content_bounds) - 12.0, hud_y);
   [CATransaction commit];
   RosetteMachOUpdateFPSHUDTextOnMainThread();
 }
@@ -992,6 +1401,9 @@ int rosette_macho_native_window_set_drawable_owner(int owned_by_swapchain) {
       const BOOL requested = owned_by_swapchain != 0;
       changed = requested != g_drawable_owned_by_swapchain;
       g_drawable_owned_by_swapchain = requested;
+      if (g_pe32_gdi_surface_layer) {
+        g_pe32_gdi_surface_layer.hidden = requested;
+      }
       if (!requested) {
         // A later window admission starts a new contract from its logical
         // bounds.  Never let a stale guest extent leak into that session.
@@ -1244,6 +1656,212 @@ int rosette_macho_native_window_ensure(uint32_t width, uint32_t height,
     });
   }
   return result ? 1 : 0;
+}
+
+int rosette_macho_native_window_choose_directory(const char *initial_directory,
+                                                int restrict_to_root,
+                                                char *output_path,
+                                                size_t output_capacity) {
+  if (!initial_directory || !output_path || output_capacity < 2) return -1;
+  output_path[0] = '\0';
+  NSString *initialPath = [NSString stringWithUTF8String:initial_directory];
+  if (!initialPath) return -1;
+
+  __block int result = -1;
+  @autoreleasepool {
+    RosetteMachORunOnMainThreadSync(^{
+      NSOpenPanel *panel = [NSOpenPanel openPanel];
+      panel.canChooseFiles = NO;
+      panel.canChooseDirectories = YES;
+      panel.allowsMultipleSelection = NO;
+      panel.canCreateDirectories = NO;
+      panel.resolvesAliases = YES;
+      panel.title = restrict_to_root ? @"Select folder inside Rosette sandbox" : @"Select installation folder";
+      panel.prompt = @"Choose Folder";
+      panel.directoryURL = [NSURL fileURLWithPath:initialPath isDirectory:YES];
+
+      if ([panel runModal] != NSModalResponseOK || !panel.URL) {
+        result = 0;
+        return;
+      }
+
+      NSString *selectedPath = panel.URL.URLByResolvingSymlinksInPath.path.stringByStandardizingPath;
+      if (!selectedPath) {
+        result = -1;
+        return;
+      }
+      if (restrict_to_root) {
+        NSString *sandboxRoot = initialPath.stringByResolvingSymlinksInPath.stringByStandardizingPath;
+        if (!sandboxRoot) {
+          result = -1;
+          return;
+        }
+        NSString *sandboxPrefix = [sandboxRoot stringByAppendingString:@"/"];
+        if (![selectedPath isEqualToString:sandboxRoot] &&
+            ![selectedPath hasPrefix:sandboxPrefix]) {
+          NSAlert *alert = [[NSAlert alloc] init];
+          alert.messageText = @"Choose a folder inside Rosette's sandbox";
+          alert.informativeText = @"YukiLeopard has restricted this run to its admitted folder. Choose a folder within that folder.";
+          alert.alertStyle = NSAlertStyleInformational;
+          [alert runModal];
+          result = 0;
+          return;
+        }
+      }
+      if (![selectedPath getFileSystemRepresentation:output_path
+                                           maxLength:output_capacity]) {
+        output_path[0] = '\0';
+        result = -1;
+        return;
+      }
+      result = 1;
+    });
+  }
+  return result;
+}
+
+// A PE32 GDI dialog paints a complete client surface, unlike the fixed-size
+// Vulkan presentation path. Give compact dialogs a compact host window so the
+// bridge does not enlarge a 320x249 installer page to fill a 1280x720 canvas.
+// The larger minimum leaves room for Rosette's toolbar and FPS HUD.
+int rosette_macho_native_window_set_gdi_content_size(uint32_t source_width,
+                                                     uint32_t source_height) {
+  if (!source_width || !source_height || source_width > 2048u ||
+      source_height > 1536u) {
+    return 0;
+  }
+  const uint32_t content_width = MAX(source_width, kRosetteGDIWindowMinWidth);
+  const uint32_t content_height =
+      MAX(source_height, kRosetteGDIWindowMinHeight);
+  __block BOOL result = NO;
+  @autoreleasepool {
+    RosetteMachORunOnMainThreadSync(^{
+      // A live Vulkan swapchain owns both the layer extent and its window
+      // contract. The GDI fallback must not resize underneath that owner.
+      if (g_drawable_owned_by_swapchain || g_fullscreen) {
+        return;
+      }
+      if (!RosetteMachOEnsureWindowOnMainThread(g_width, g_height, nil)) {
+        return;
+      }
+      g_pe32_gdi_content_size_active = YES;
+      g_pe32_gdi_content_width = content_width;
+      g_pe32_gdi_content_height = content_height;
+      g_pe32_gdi_source_width = source_width;
+      g_pe32_gdi_source_height = source_height;
+      const NSSize content_size = NSMakeSize((CGFloat)content_width,
+                                            (CGFloat)content_height);
+      g_window.contentMinSize = content_size;
+      g_window.contentMaxSize = content_size;
+      [g_window setContentSize:content_size];
+      if (g_view) {
+        [g_view setFrameSize:content_size];
+        [g_view setBoundsSize:content_size];
+      }
+      g_window.acceptsMouseMovedEvents = YES;
+      RosetteMachOPlaceWindowSafely();
+      RosetteMachOUpdateMetalDrawable();
+      RosetteMachOEnsureFPSHUDOnMainThread();
+      result = RosetteMachOContentSizeMatchesLocked();
+      fprintf(stderr,
+              "macho-processor: PE32 GDI CONTENT SIZE: decision=%s "
+              "source=%ux%u content=%ux%u\n",
+              result ? "applied" : "failed", (unsigned)source_width,
+              (unsigned)source_height, (unsigned)content_width,
+              (unsigned)content_height);
+    });
+  }
+  return result ? 1 : 0;
+}
+
+// Keep the most recent PE32 GDI image as ordinary Core Animation content.
+// A CAMetalDrawable is a presentation result, not a retained front buffer:
+// after AppKit recreates or reconfigures the drawable, an idle GDI guest may
+// not issue another paint to restore the image. The retained layer lets the
+// window redraw the same guest pixels after expose/resize events.
+uint64_t rosette_macho_native_window_present_gdi_surface(
+    const uint8_t *pixels, uint64_t source_length, uint32_t source_width,
+    uint32_t source_height, uint64_t row_pitch) {
+  if (!pixels || !source_width || !source_height || source_width > 2048u ||
+      source_height > 1536u) {
+    return 0;
+  }
+  const uint64_t tight_pitch = (uint64_t)source_width * 4u;
+  const uint64_t effective_pitch = row_pitch ? row_pitch : tight_pitch;
+  if (effective_pitch < tight_pitch || effective_pitch > 64u * 1024u * 1024u ||
+      source_height > UINT64_MAX / effective_pitch ||
+      source_length < effective_pitch * source_height) {
+    return 0;
+  }
+
+  __block uint64_t presented = 0;
+  @autoreleasepool {
+    RosetteMachORunOnMainThreadSync(^{
+      if (!RosetteMachOEnsureWindowOnMainThread(g_width, g_height, nil) ||
+          !g_metal_layer || g_drawable_owned_by_swapchain) {
+        return;
+      }
+      RosetteMachOUpdateMetalDrawable();
+
+      CFDataRef frame_data = CFDataCreate(
+          kCFAllocatorDefault, pixels, (CFIndex)source_length);
+      if (!frame_data) return;
+      CGDataProviderRef provider = CGDataProviderCreateWithCFData(frame_data);
+      CFRelease(frame_data);
+      if (!provider) return;
+      CGColorSpaceRef color_space = CGColorSpaceCreateDeviceRGB();
+      if (!color_space) {
+        CGDataProviderRelease(provider);
+        return;
+      }
+      CGImageRef image = CGImageCreate(
+          source_width, source_height, 8, 32, (size_t)effective_pitch,
+          color_space,
+          kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast, provider,
+          NULL, false, kCGRenderingIntentDefault);
+      CGColorSpaceRelease(color_space);
+      CGDataProviderRelease(provider);
+      if (!image) return;
+
+      if (!g_pe32_gdi_surface_layer) {
+        g_pe32_gdi_surface_layer = [CALayer layer];
+        g_pe32_gdi_surface_layer.name = @"Rosette PE32 GDI Surface";
+        g_pe32_gdi_surface_layer.anchorPoint = CGPointMake(0.0, 0.0);
+        g_pe32_gdi_surface_layer.autoresizingMask =
+            kCALayerWidthSizable | kCALayerHeightSizable;
+        g_pe32_gdi_surface_layer.contentsGravity = kCAGravityResizeAspect;
+        g_pe32_gdi_surface_layer.opaque = YES;
+        g_pe32_gdi_surface_layer.zPosition = 800.0;
+        [g_metal_layer addSublayer:g_pe32_gdi_surface_layer];
+      }
+
+      const CGFloat background[4] = {
+          pixels[0] / 255.0, pixels[1] / 255.0, pixels[2] / 255.0,
+          pixels[3] / 255.0};
+      CGColorSpaceRef background_space = CGColorSpaceCreateDeviceRGB();
+      if (background_space) {
+        CGColorRef background_color =
+            CGColorCreate(background_space, background);
+        CGColorSpaceRelease(background_space);
+        if (background_color) {
+          g_pe32_gdi_surface_layer.backgroundColor = background_color;
+          CGColorRelease(background_color);
+        }
+      }
+
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      g_pe32_gdi_surface_layer.frame = g_metal_layer.bounds;
+      g_pe32_gdi_surface_layer.contentsScale =
+          MAX(g_metal_layer.contentsScale, 1.0);
+      g_pe32_gdi_surface_layer.hidden = NO;
+      g_pe32_gdi_surface_layer.contents = (__bridge id)image;
+      [CATransaction commit];
+      CGImageRelease(image);
+      presented = ++g_guest_frames_presented;
+    });
+  }
+  return presented;
 }
 
 /// The main window's title is Rosette's, not the guest's: "Rosette — frame N".
@@ -1717,6 +2335,199 @@ uint64_t rosette_macho_native_window_present_frame(
   return presented;
 }
 
+/// Rasterize a guest DrawTextW call into Rosette's bounded top-down RGBA
+/// surface. This uses CoreText only as a glyph rasterizer; the guest still
+/// owns layout rectangles, colors, font size, flags and the resulting pixels.
+static _Atomic uint32_t g_gdi_text_raster_trace_count = ATOMIC_VAR_INIT(0);
+
+int rosette_macho_native_window_draw_gdi_text_rgba(
+    uint8_t *pixels, uint32_t width, uint32_t height, uint32_t row_pitch,
+    const uint16_t *utf16, size_t utf16_count, int32_t left, int32_t top,
+    int32_t right, int32_t bottom, uint32_t colorref, float font_size,
+    uint32_t flags) {
+  if (!pixels || !utf16 || !width || !height || width > 2048u ||
+      height > 1536u || row_pitch < width * 4u || !utf16_count ||
+      utf16_count > 4096u || right <= left || bottom <= top) {
+    return 0;
+  }
+
+  CGColorSpaceRef color_space = CGColorSpaceCreateDeviceRGB();
+  if (!color_space) return 0;
+  CGContextRef context = CGBitmapContextCreate(
+      pixels, width, height, 8, row_pitch, color_space,
+      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+  if (!context) {
+    CGColorSpaceRelease(color_space);
+    return 0;
+  }
+
+  CFStringRef string = CFStringCreateWithCharacters(
+      kCFAllocatorDefault, (const UniChar *)utf16, (CFIndex)utf16_count);
+  CTFontRef font = CTFontCreateWithName(CFSTR("Helvetica"),
+                                        fmaxf(font_size, 1.0f), NULL);
+  const CGFloat red = (CGFloat)(colorref & 0xffu) / 255.0;
+  const CGFloat green = (CGFloat)((colorref >> 8) & 0xffu) / 255.0;
+  const CGFloat blue = (CGFloat)((colorref >> 16) & 0xffu) / 255.0;
+  const CGFloat components[] = {red, green, blue, 1.0};
+  CGColorRef foreground = CGColorCreate(color_space, components);
+  CGColorSpaceRelease(color_space);
+  if (!foreground) {
+    if (font) CFRelease(font);
+    if (string) CFRelease(string);
+    CGContextRelease(context);
+    return 0;
+  }
+  CTTextAlignment alignment = (flags & 0x2u) ? kCTTextAlignmentRight
+                              : (flags & 0x1u) ? kCTTextAlignmentCenter
+                                               : kCTTextAlignmentLeft;
+  CTParagraphStyleSetting paragraph_setting = {
+      kCTParagraphStyleSpecifierAlignment, sizeof(alignment), &alignment};
+  CTParagraphStyleRef paragraph = CTParagraphStyleCreate(&paragraph_setting, 1);
+  const void *keys[] = {kCTFontAttributeName, kCTForegroundColorAttributeName,
+                        kCTParagraphStyleAttributeName};
+  const void *values[] = {font, foreground, paragraph};
+  CFDictionaryRef attributes =
+      CFDictionaryCreate(kCFAllocatorDefault, keys, values, 3,
+                         &kCFTypeDictionaryKeyCallBacks,
+                         &kCFTypeDictionaryValueCallBacks);
+  CFAttributedStringRef attributed = attributes && string
+      ? CFAttributedStringCreate(kCFAllocatorDefault, string, attributes)
+      : NULL;
+  CTFramesetterRef framesetter = attributed
+      ? CTFramesetterCreateWithAttributedString(attributed)
+      : NULL;
+  CGMutablePathRef path = CGPathCreateMutable();
+  const CGRect text_rect = CGRectMake(
+      (CGFloat)left, (CGFloat)height - (CGFloat)bottom,
+      (CGFloat)(right - left), (CGFloat)(bottom - top));
+  if (path) CGPathAddRect(path, NULL, text_rect);
+  CTFrameRef text_frame = framesetter && path
+      ? CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), path, NULL)
+      : NULL;
+
+  int rendered = 0;
+  int used_single_line_fallback = 0;
+  CFArrayRef frame_lines = text_frame ? CTFrameGetLines(text_frame) : NULL;
+  CFIndex frame_line_count = frame_lines ? CFArrayGetCount(frame_lines) : 0;
+  CFIndex glyph_count = 0;
+  for (CFIndex index = 0; index < frame_line_count; ++index) {
+    CTLineRef line = (CTLineRef)CFArrayGetValueAtIndex(frame_lines, index);
+    if (line) glyph_count += CTLineGetGlyphCount(line);
+  }
+  if (text_frame) {
+    CGContextSaveGState(context);
+    // `text_rect` was already converted from Win32's top-down client
+    // coordinates to CoreText's lower-left path coordinates above. Flipping
+    // the bitmap context here as well applies a second vertical inversion and
+    // makes guest DrawTextW output upside down in the presented RGBA surface.
+    CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+    CGContextClipToRect(context, text_rect);
+    if (frame_line_count > 0) {
+      CTFrameDraw(text_frame, context);
+    } else if (attributed) {
+      // Small Windows controls often supply a clip rectangle shorter than
+      // Core Text's full ascent+descent line box. A framesetter then returns a
+      // valid but empty frame, which used to report success while painting no
+      // glyphs. Keep the guest rectangle as the clip and position one line
+      // explicitly so clipped Win32 text remains visible.
+      CTLineRef single_line = CTLineCreateWithAttributedString(attributed);
+      if (single_line) {
+        CGFloat ascent = 0.0;
+        CGFloat descent = 0.0;
+        CGFloat leading = 0.0;
+        const CGFloat line_width = (CGFloat)CTLineGetTypographicBounds(
+            single_line, &ascent, &descent, &leading);
+        CGFloat text_x = CGRectGetMinX(text_rect);
+        if (flags & 0x2u) {
+          text_x = CGRectGetMaxX(text_rect) - line_width;
+        } else if (flags & 0x1u) {
+          text_x = CGRectGetMinX(text_rect) +
+                   (CGRectGetWidth(text_rect) - line_width) * 0.5;
+        }
+        CGFloat baseline_y = CGRectGetMaxY(text_rect) - ascent;
+        if (flags & 0x8u) {
+          baseline_y = CGRectGetMinY(text_rect) + descent;
+        } else if (flags & 0x4u) {
+          baseline_y = CGRectGetMidY(text_rect) + (descent - ascent) * 0.5;
+        }
+        CGContextSetTextPosition(context, text_x, baseline_y);
+        CTLineDraw(single_line, context);
+        glyph_count = CTLineGetGlyphCount(single_line);
+        CFRelease(single_line);
+        used_single_line_fallback = 1;
+      }
+    }
+    CGContextRestoreGState(context);
+    rendered = frame_line_count > 0 || used_single_line_fallback;
+  }
+
+  const char *text_trace = getenv("ROSETTE_PE32_GDI_TEXT_RASTER_TRACE");
+  if (text_trace && text_trace[0] && text_trace[0] != '0' &&
+      atomic_fetch_add_explicit(&g_gdi_text_raster_trace_count, 1,
+                                memory_order_relaxed) < 48) {
+    fprintf(stderr,
+            "PE32_GDI_TEXT_NATIVE: units=%zu frame_lines=%ld glyphs=%ld fallback=%d rendered=%d rect=%d,%d,%d,%d font=%.1f color=0x%06X flags=0x%08X\n",
+            utf16_count, (long)frame_line_count, (long)glyph_count,
+            used_single_line_fallback, rendered, left, top, right, bottom,
+            font_size, colorref & 0x00ffffffu, flags);
+  }
+
+  if (text_frame) CFRelease(text_frame);
+  if (path) CGPathRelease(path);
+  if (framesetter) CFRelease(framesetter);
+  if (attributed) CFRelease(attributed);
+  if (attributes) CFRelease(attributes);
+  if (paragraph) CFRelease(paragraph);
+  if (foreground) CGColorRelease(foreground);
+  if (font) CFRelease(font);
+  if (string) CFRelease(string);
+  CGContextRelease(context);
+  return rendered;
+}
+
+int rosette_macho_native_window_measure_gdi_text_width(
+    const uint16_t *utf16, size_t utf16_count, float font_size,
+    int32_t *width_out) {
+  if (!utf16 || !utf16_count || utf16_count > 4096 || !width_out ||
+      !isfinite(font_size) || font_size <= 0.0f) {
+    return 0;
+  }
+  CFStringRef string = CFStringCreateWithCharacters(
+      kCFAllocatorDefault, (const UniChar *)utf16, (CFIndex)utf16_count);
+  CTFontRef font = CTFontCreateWithName(CFSTR("Helvetica"), font_size, NULL);
+  if (!string || !font) {
+    if (font) CFRelease(font);
+    if (string) CFRelease(string);
+    return 0;
+  }
+  const void *keys[] = {kCTFontAttributeName};
+  const void *values[] = {font};
+  CFDictionaryRef attributes = CFDictionaryCreate(
+      kCFAllocatorDefault, keys, values, 1,
+      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CFAttributedStringRef attributed = attributes
+      ? CFAttributedStringCreate(kCFAllocatorDefault, string, attributes)
+      : NULL;
+  CTLineRef line = attributed ? CTLineCreateWithAttributedString(attributed) : NULL;
+  if (!line) {
+    if (attributed) CFRelease(attributed);
+    if (attributes) CFRelease(attributes);
+    CFRelease(font);
+    CFRelease(string);
+    return 0;
+  }
+  const double advance = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+  int success = isfinite(advance) && advance >= 0.0 &&
+                advance <= (double)INT32_MAX;
+  if (success) *width_out = (int32_t)ceil(advance);
+  CFRelease(line);
+  if (attributed) CFRelease(attributed);
+  if (attributes) CFRelease(attributes);
+  CFRelease(font);
+  CFRelease(string);
+  return success;
+}
+
 // The one keyboard layout, stated once for the reader and the report. Keys are
 // macOS virtual key codes. Enter and Space both confirm (A) and Escape backs
 // out (B), because the first thing any title asks of a player is a menu.
@@ -1868,7 +2679,25 @@ int rosette_macho_native_window_poll_keyboard_event(
   return 1;
 }
 
+int rosette_macho_native_window_poll_pe32_mouse_event(
+    RosetteMachOHostMouseEvent *out) {
+  if (!out) return 0;
+  memset(out, 0, sizeof(*out));
+  pthread_mutex_lock(&g_pe32_mouse_lock);
+  if (g_pe32_mouse_event_count == 0u) {
+    pthread_mutex_unlock(&g_pe32_mouse_lock);
+    return 0;
+  }
+  *out = g_pe32_mouse_event_queue[g_pe32_mouse_event_head];
+  g_pe32_mouse_event_head =
+      (g_pe32_mouse_event_head + 1u) % kRosettePE32MouseEventQueueCapacity;
+  --g_pe32_mouse_event_count;
+  pthread_mutex_unlock(&g_pe32_mouse_lock);
+  return 1;
+}
+
 uint32_t rosette_macho_native_window_pump_events(void) {
+  RosetteMachOStartPE32AutomationSocketIfRequested();
   __block uint32_t count = 0;
   @autoreleasepool {
     RosetteMachORunOnMainThreadSync(^{
@@ -1929,7 +2758,9 @@ RosetteMachONativeWindowStatus rosette_macho_native_window_status(void) {
 // replaces the content view while this explicit context is alive. In
 // particular, a live Vulkan drawable contract always wins and is never
 // replaced by the legacy path.
-int rosette_macho_legacy_gl_context_create(uint32_t width, uint32_t height) {
+static int RosetteMachOCreateLegacyGLContextWithFormat(
+    uint32_t width, uint32_t height, const char *title, uint32_t color_bits,
+    uint32_t alpha_bits, uint32_t depth_bits, uint32_t stencil_bits) {
   (void)width;
   (void)height;
   __block int created = 0;
@@ -1937,7 +2768,7 @@ int rosette_macho_legacy_gl_context_create(uint32_t width, uint32_t height) {
     RosetteMachORunOnMainThreadSync(^{
       if (g_drawable_contract_active) {
         fprintf(stderr,
-                "pe32-opengl: refused WGL context while Vulkan owns the "
+                "legacy-opengl: refused compatibility context while Vulkan owns the "
                 "native drawable\n");
         return;
       }
@@ -1956,13 +2787,13 @@ int rosette_macho_legacy_gl_context_create(uint32_t width, uint32_t height) {
           NSOpenGLProfileVersionLegacy,
           NSOpenGLPFADoubleBuffer,
           NSOpenGLPFAColorSize,
-          24,
+          (NSOpenGLPixelFormatAttribute)color_bits,
           NSOpenGLPFAAlphaSize,
-          8,
+          (NSOpenGLPixelFormatAttribute)alpha_bits,
           NSOpenGLPFADepthSize,
-          24,
+          (NSOpenGLPixelFormatAttribute)depth_bits,
           NSOpenGLPFAStencilSize,
-          8,
+          (NSOpenGLPixelFormatAttribute)stencil_bits,
           0};
       NSOpenGLPixelFormat *pixel_format =
           [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
@@ -2012,7 +2843,10 @@ int rosette_macho_legacy_gl_context_create(uint32_t width, uint32_t height) {
                           positioned:NSWindowAbove
                           relativeTo:g_legacy_gl_view];
       g_legacy_gl_previous_title = [g_window.title copy];
-      g_window.title = @"Playable 3D Maze";
+      NSString *window_title = title != NULL
+                                   ? [NSString stringWithUTF8String:title]
+                                   : nil;
+      g_window.title = window_title != nil ? window_title : @"Rosette";
       g_window.contentView = g_legacy_gl_container;
       g_window.initialFirstResponder = g_legacy_gl_view;
       [g_window makeFirstResponder:g_legacy_gl_view];
@@ -2024,8 +2858,8 @@ int rosette_macho_legacy_gl_context_create(uint32_t width, uint32_t height) {
       atomic_store_explicit(&g_presented_fps_valid, false, memory_order_release);
       RosetteMachOUpdateFPSHUDTextOnMainThread();
       created = 1;
-      fprintf(stderr,
-              "pe32-opengl: compatibility context created window=%ux%u "
+        fprintf(stderr,
+                "legacy-opengl: compatibility context created window=%ux%u "
               "fps_hud=legacy_gl_overlay\n",
               (unsigned)g_window.contentView.bounds.size.width,
               (unsigned)g_window.contentView.bounds.size.height);
@@ -2034,12 +2868,64 @@ int rosette_macho_legacy_gl_context_create(uint32_t width, uint32_t height) {
   return created;
 }
 
+int rosette_macho_legacy_gl_context_create_named_format(
+    uint32_t width, uint32_t height, const char *title, uint32_t color_bits,
+    uint32_t alpha_bits, uint32_t depth_bits, uint32_t stencil_bits) {
+  return RosetteMachOCreateLegacyGLContextWithFormat(
+      width, height, title, color_bits, alpha_bits, depth_bits, stencil_bits);
+}
+
+int rosette_macho_legacy_gl_context_create_named(uint32_t width,
+                                                 uint32_t height,
+                                                 const char *title) {
+  return RosetteMachOCreateLegacyGLContextWithFormat(width, height, title,
+                                                      24, 8, 24, 8);
+}
+
+// PE32 callers historically used a fixed label. Mach-O SDL guests pass the
+// window title they selected through SDL_CreateWindow instead.
+int rosette_macho_legacy_gl_context_create(uint32_t width, uint32_t height) {
+  return rosette_macho_legacy_gl_context_create_named(width, height,
+                                                       "Playable 3D Maze");
+}
+
 int rosette_macho_legacy_gl_make_current(void) {
   NSOpenGLContext *context = g_legacy_gl_context;
   if (context == nil) return 0;
   [context makeCurrentContext];
   [context update];
   return [NSOpenGLContext currentContext] == context ? 1 : 0;
+}
+
+int rosette_macho_legacy_gl_query_attribute(uint32_t attribute, int32_t *value) {
+  if (value == NULL || g_legacy_gl_context == nil ||
+      [NSOpenGLContext currentContext] != g_legacy_gl_context) {
+    return 0;
+  }
+  if (attribute == 4u) {
+    GLint color_bits = 0;
+    [g_legacy_gl_context.pixelFormat
+        getValues:&color_bits
+      forAttribute:NSOpenGLPFAColorSize
+    forVirtualScreen:0];
+    *value = color_bits;
+    return 1;
+  }
+  GLenum parameter = 0;
+  switch (attribute) {
+  case 0u: parameter = GL_RED_BITS; break;
+  case 1u: parameter = GL_GREEN_BITS; break;
+  case 2u: parameter = GL_BLUE_BITS; break;
+  case 3u: parameter = GL_ALPHA_BITS; break;
+  case 5u: parameter = GL_DOUBLEBUFFER; break;
+  case 6u: parameter = GL_DEPTH_BITS; break;
+  case 7u: parameter = GL_STENCIL_BITS; break;
+  default: return 0;
+  }
+  GLint queried = 0;
+  glGetIntegerv(parameter, &queried);
+  *value = queried;
+  return 1;
 }
 
 int rosette_macho_legacy_gl_clear_current(void) {

@@ -130,6 +130,18 @@ typedef struct RosetteMachOHostKeyboardEvent {
 _Static_assert(sizeof(RosetteMachOHostKeyboardEvent) == 8,
                "host keyboard event must match the Zig SDL input hook");
 
+// A mouse transition captured over the PE32 GDI image. Coordinates are
+// top-left-origin source pixels; kind is 0=move, 1/2=left down/up,
+// 3/4=right down/up, 5/6=middle down/up. `buttons` uses Win32 MK_* bits.
+typedef struct RosetteMachOHostMouseEvent {
+  int32_t x;
+  int32_t y;
+  uint32_t kind;
+  uint32_t buttons;
+} RosetteMachOHostMouseEvent;
+_Static_assert(sizeof(RosetteMachOHostMouseEvent) == 16,
+               "PE32 host mouse event must match the Zig input hook");
+
 // The Zig mirror in lib/gpu/window_geometry.zig is filled by writing through
 // a pointer to this type, so the two layouts have to be the same object. A
 // field added on one side and not the other has no compiler that can see
@@ -146,10 +158,17 @@ int rosette_macho_native_window_read_controller_state(
     RosetteMachOKeyboardControllerState *out);
 int rosette_macho_native_window_poll_keyboard_event(
     RosetteMachOHostKeyboardEvent *out);
+int rosette_macho_native_window_poll_pe32_mouse_event(
+    RosetteMachOHostMouseEvent *out);
 
 int rosette_macho_native_application_ensure(void);
 int rosette_macho_native_window_ensure(uint32_t width, uint32_t height,
                                       const char *title);
+// Fit the host window to the PE32 GDI client surface, keeping small dialogs at
+// a readable 640x360 logical minimum. This does not change the Vulkan window
+// or swapchain size contract.
+int rosette_macho_native_window_set_gdi_content_size(uint32_t source_width,
+                                                     uint32_t source_height);
 // Publish successful native presents for the input latch and their measured
 // WSI cadence for a passive, low-frequency on-window HUD.
 void rosette_macho_native_window_set_frame_counter(uint64_t raw_frame,
@@ -162,6 +181,12 @@ int rosette_macho_native_window_set_title(const char *title);
 int rosette_macho_native_window_set_size(uint32_t width, uint32_t height);
 int rosette_macho_native_window_show(void);
 int rosette_macho_native_window_hide(void);
+// Synchronously ask AppKit for one directory. Returns 1 for a selection, 0
+// for cancel, and -1 for invalid arguments or a path that does not fit.
+int rosette_macho_native_window_choose_directory(const char *initial_directory,
+                                                int restrict_to_root,
+                                                char *output_path,
+                                                size_t output_capacity);
 int rosette_macho_native_window_set_fullscreen(int fullscreen);
 int rosette_macho_native_window_attach_metal_layer(void);
 // Lock-free read of the layer published after it is attached to the native
@@ -197,6 +222,19 @@ uint64_t rosette_macho_native_window_present_frame(
     uint64_t serial, const uint8_t *pixels, uint64_t source_length,
     uint32_t source_width, uint32_t source_height, uint64_t row_pitch,
     uint32_t format, uint8_t orientation, uint8_t fit);
+// Present a PE32 GDI surface as retained Core Animation content. Unlike a
+// CAMetalDrawable, the last GDI image remains available for AppKit redraws.
+uint64_t rosette_macho_native_window_present_gdi_surface(
+    const uint8_t *pixels, uint64_t source_length, uint32_t source_width,
+    uint32_t source_height, uint64_t row_pitch);
+int rosette_macho_native_window_draw_gdi_text_rgba(
+    uint8_t *pixels, uint32_t width, uint32_t height, uint32_t row_pitch,
+    const uint16_t *utf16, size_t utf16_count, int32_t left, int32_t top,
+    int32_t right, int32_t bottom, uint32_t colorref, float font_size,
+    uint32_t flags);
+int rosette_macho_native_window_measure_gdi_text_width(
+    const uint16_t *utf16, size_t utf16_count, float font_size,
+    int32_t *width_out);
 // A copied, completed acquired-image readback. This NEVER takes a drawable
 // from MoltenVK or counts as a guest/native Vulkan present. flags: PNG=1,
 // independent opaque-RGB Cocoa preview=2, diagnostic +4 EV comparison=4,
@@ -225,6 +263,17 @@ _Static_assert(offsetof(RosetteMachOReadbackFrame, width) == 48 &&
 uint32_t rosette_macho_native_window_capture_frame(
     const RosetteMachOReadbackFrame *frame);
 uint32_t rosette_macho_native_window_pump_events(void);
+int rosette_macho_legacy_gl_context_create_named(uint32_t width,
+                                                  uint32_t height,
+                                                  const char *title);
+int rosette_macho_legacy_gl_context_create_named_format(
+    uint32_t width, uint32_t height, const char *title, uint32_t color_bits,
+    uint32_t alpha_bits, uint32_t depth_bits, uint32_t stencil_bits);
+int rosette_macho_legacy_gl_query_attribute(uint32_t attribute, int32_t *value);
+int rosette_macho_legacy_gl_make_current(void);
+int rosette_macho_legacy_gl_clear_current(void);
+int rosette_macho_legacy_gl_swap(void);
+int rosette_macho_legacy_gl_context_delete(void);
 RosetteMachONativeWindowStatus rosette_macho_native_window_status(void);
 void rosette_macho_native_window_shutdown(void);
 

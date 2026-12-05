@@ -598,6 +598,11 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
     button.translatesAutoresizingMaskIntoConstraints = NO;
     [button.widthAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
     item.view = button;
+    // Custom NSToolbar views need an explicit host size so AppKit's toolbar
+    // item layout does not infer a conflicting width from the checkbox's
+    // intrinsic size while laying out the key-view loop.
+    item.minSize = NSMakeSize(64.0, 28.0);
+    item.maxSize = item.minSize;
     self.fpsButton = button;
     return item;
   }
@@ -612,15 +617,23 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
     slider.numberOfTickMarks = 0;
     slider.continuous = YES;
     [slider.widthAnchor constraintEqualToConstant:112.0].active = YES;
-    NSStackView *stack = [[NSStackView alloc] initWithFrame:NSMakeRect(0, 0, 185, 28)];
+    // The label, 112pt slider and 7pt spacing need more than 185pt at the
+    // system toolbar font size. Keep the explicit Auto Layout width and the
+    // NSToolbar item's admitted size in agreement to avoid an unsatisfiable
+    // constraint exception when a window first shows its toolbar.
+    const CGFloat brightnessItemWidth = 210.0;
+    NSStackView *stack = [[NSStackView alloc] initWithFrame:NSMakeRect(
+        0, 0, brightnessItemWidth, 28)];
     [stack addArrangedSubview:label];
     [stack addArrangedSubview:slider];
     stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     stack.alignment = NSLayoutAttributeCenterY;
     stack.spacing = 7.0;
-    [stack.widthAnchor constraintEqualToConstant:185.0].active = YES;
+    [stack.widthAnchor constraintEqualToConstant:brightnessItemWidth].active = YES;
     [stack.heightAnchor constraintEqualToConstant:28.0].active = YES;
     item.view = stack;
+    item.minSize = NSMakeSize(brightnessItemWidth, 28.0);
+    item.maxSize = item.minSize;
     self.brightnessSlider = slider;
     return item;
   }
