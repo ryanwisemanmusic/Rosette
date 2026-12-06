@@ -27,10 +27,6 @@ pub const root_signature_serialize = @import("root_signature_serialize.zig");
 pub const gpu_virtual_address = @import("gpu_virtual_address.zig");
 pub const gpu_address_map = @import("gpu_address_map.zig");
 pub const gpu_virtual_memory = @import("gpu_virtual_memory.zig");
-pub const xbox_memory_srv = @import("xbox/memory_srv.zig");
-pub const xbox_memory_uav = @import("xbox/memory_uav.zig");
-pub const xbox_committed_resource = @import("xbox/committed_resource.zig");
-pub const xbox_texture_layout = @import("xbox/texture_layout.zig");
 
 test {
     _ = resource_state;
@@ -55,8 +51,4 @@ test {
     _ = gpu_virtual_address;
     _ = gpu_address_map;
     _ = gpu_virtual_memory;
-    _ = xbox_memory_srv;
-    _ = xbox_memory_uav;
-    _ = xbox_committed_resource;
-    _ = xbox_texture_layout;
 }

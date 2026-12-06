@@ -30,8 +30,8 @@ pub fn serialize(
 ) ![]u8 {
     if (description.parameters.len > root.max_parameters) return error.TooManyParameters;
 
-    // Validate all known Windows semantics while retaining any opaque console
-    // flag bits verbatim in the serialized header for a later Xbox backend.
+    // Validate known Windows semantics while retaining opaque platform flag
+    // bits verbatim for a future console backend.
     var validated = description;
     validated.flags &= root.RootFlags.known;
     _ = try root.analyze(validated);
