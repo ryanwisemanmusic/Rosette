@@ -1631,6 +1631,17 @@ pub fn decodeLegacyInstruction(bytes: []const u8, mode: ExecutionMode) DecodedIn
 
     const opcode = bytes[pos];
 
+    // Windows reserves INT 29h for __fastfail. Treat this exact long-mode
+    // encoding as a guest termination boundary; other software interrupts
+    // remain outside the runtime's current delivery model.
+    if (opcode == 0xCD) {
+        if (mode != .long64 or pos != 0 or bytes.len < 2 or bytes[1] != 0x29) return .{};
+        d.op = .windows_fast_fail;
+        d.imm = bytes[1];
+        d.len = 2;
+        return d;
+    }
+
     if (opcode == 0x62) {
         // In 64-bit mode 0x62 is the EVEX prefix. Route it through the same
         // decoder used by standalone ISA tests; treating it as legacy BOUND
@@ -1793,7 +1804,11 @@ pub fn decodeLegacyInstruction(bytes: []const u8, mode: ExecutionMode) DecodedIn
             if (pos + 2 > bytes.len) return .{};
             d.addr = @as(u64, @bitCast(@as(i64, @as(i8, @bitCast(bytes[pos + 1])))));
             d.rip_relative = true;
-            d.len = 2;
+            // Conditional branches may carry legacy prefixes even when
+            // those prefixes do not change the branch condition. Keep them
+            // in the instruction length so execution does not resume on the
+            // displacement byte (for example F2 75 EF emitted by MSVC).
+            d.len = @intCast(pos + 2);
         },
 
         0x84, 0x85 => {

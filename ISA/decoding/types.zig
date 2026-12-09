@@ -1109,6 +1109,9 @@ pub const Op = enum(u16) {
     // VPERM2F128 is appended so existing decode-cache and trace identities
     // remain stable while the AVX2 lane-permutation path becomes executable.
     vperm2f128,
+    // The integer-bitwise alias uses a distinct opcode but the same 128-bit
+    // lane selection and zeroing semantics. Append it to preserve identities.
+    vperm2i128,
     // Additional AVX/AVX2 operations used by optimized Windows/Xenia code.
     // These stay at the end of the enum so persisted decode-cache and trace
     // identities above remain stable.
@@ -1226,6 +1229,12 @@ pub const Op = enum(u16) {
     vpmaskmovd_store,
     vpmaskmovq_load,
     vpmaskmovq_store,
+    // Windows reserves INT 29h for the non-continuable __fastfail path.
+    // Keep its runtime disposition explicit while retaining the architectural
+    // instruction's INT mnemonic for the decoder ABI registry.
+    windows_fast_fail,
+    // AVX2 immediate blend of packed 32-bit lanes.
+    vpblendd,
 };
 
 fn canonicalMnemonic(op: Op, buffer: *[32]u8) ?[]const u8 {
@@ -1234,6 +1243,7 @@ fn canonicalMnemonic(op: Op, buffer: *[32]u8) ?[]const u8 {
     // covers the whole D8-DF arithmetic family (execution switches on
     // `x87.imm`), so there is no one ISA ABI contract for it.
     if (op == .x87_binary or op == .x87_memory) return null;
+    if (op == .windows_fast_fail) return "INT";
 
     const tag = @tagName(op);
     const stem = tag[0 .. std.mem.indexOfScalar(u8, tag, '_') orelse tag.len];
@@ -1315,6 +1325,10 @@ pub const DecodedInsn = struct {
     xmm_mask: u8 = 0,
     vector_256: bool = false,
     uses_imm: bool = false,
+    // PCMPESTRI uses signed EAX/RAX and EDX/RDX lengths instead of locating
+    // the end of each string with a zero byte/word. `size` records REX.W for
+    // this instruction's length-register width.
+    pcmp_explicit_length: bool = false,
     lock: bool = false,
     // EVEX-specific fields
     opmask: u3 = 0,

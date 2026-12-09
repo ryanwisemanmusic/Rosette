@@ -1765,13 +1765,13 @@ fn withMemoryOperand(result: DecodedInsn, memory: DecodedInsn) DecodedInsn {
     return d;
 }
 
-/// Decode VPERM2F128's two 256-bit source operands and immediate. The
-/// instruction is four-operand at the architectural level: ModR/M.reg is the
-/// destination, VEX.vvvv is SRC1, and ModR/M.r/m is SRC2.
-fn decodeVexPermute2x128(vex: VexPrefix, pos: usize, modrm: anytype, imm: u8) ?DecodedInsn {
+/// Decode VPERM2F128/VPERM2I128's two 256-bit sources and immediate. These
+/// four-operand forms use ModR/M.reg as the destination, VEX.vvvv as SRC1,
+/// and ModR/M.r/m as SRC2.
+fn decodeVexPermute2x128(vex: VexPrefix, pos: usize, op: Op, modrm: anytype, imm: u8) ?DecodedInsn {
     if (!vex.l or !vex.has_66_prefix or vex.w) return null;
     return .{
-        .op = .vperm2f128,
+        .op = op,
         .size = .bits64,
         .len = @intCast(pos),
         .xmm_dst = modrm.dst_xmm,
@@ -2206,6 +2206,10 @@ fn decodeVexMap3A(vex: VexPrefix, pos: usize, opcode: u8, modrm: anytype, imm: u
     // by the caller). The immediate controls operation selection, element
     // insertion/sign extension, or broadcast behavior.
     return switch (opcode) {
+        0x02 => if (vex.has_66_prefix and !vex.w)
+            decodeVexNdsImm(vex, pos, .vpblendd, modrm, imm)
+        else
+            null, // VPBLENDD
         // VPERMQ ymm1, ymm2/m256, imm8 is VEX.256.66.0F3A.W1 00 /r ib.
         // VEX.vvvv is reserved and therefore decodes as zero (raw 1111b).
         0x00 => if (vex.has_66_prefix and vex.w and vex.l and vex.vvvv == 0)
@@ -2243,7 +2247,8 @@ fn decodeVexMap3A(vex: VexPrefix, pos: usize, opcode: u8, modrm: anytype, imm: u
         else
             decodeVexExtractElementReturn(vex, pos, .vpextrd, modrm, imm, .bits32), // VPEXTRD / VPEXTRQ
         0x17 => decodeVexExtractPsReturn(vex, pos, modrm, imm), // EXTRACTPS
-        0x06 => decodeVexPermute2x128(vex, pos, modrm, imm), // VPERM2F128
+        0x06 => decodeVexPermute2x128(vex, pos, .vperm2f128, modrm, imm), // VPERM2F128
+        0x46 => decodeVexPermute2x128(vex, pos, .vperm2i128, modrm, imm), // VPERM2I128
         0x18 => decodeVexLane128(vex, pos, .vinsertf128, modrm, imm), // VINSERTF128
         0x19 => decodeVexLane128(vex, pos, .vextractf128, modrm, imm), // VEXTRACTF128
         0x1A => decodeVexReturnImm(vex, pos, .vbroadcastf128, modrm, imm), // VBROADCASTF128
@@ -3688,6 +3693,7 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
 
     if (opcode_map == 3 and prefix == 1 and !rex_w) {
         switch (opcode) {
+            0x02 => return decodeVex3Nds(bytes, start_pos, vex, .vpblendd, true) orelse .{},
             0x0F => return decodeVex3Nds(bytes, start_pos, vex, .vpalignr, true) orelse .{},
             0x08, 0x09 => if (vex.vvvv == 0) {
                 // One source, the r/m operand, in both source slots (see
@@ -4496,11 +4502,11 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VPERM2F128, VINSERTF128/VEXTRACTF128/VINSERTI128, and VEXTRACTI128 are
-    // the 0F3A lane forms. Their
+    // VPERM2F128/VPERM2I128 and VINSERTF128/VEXTRACTF128/VINSERTI128/
+    // VEXTRACTI128 are the 0F3A lane forms. Their
     // ModR/M operand direction is not the generic NDS direction, so use the
     // shared lane decoder rather than duplicating a subtly different layout.
-    if (opcode_map == 3 and opcode == 0x06 and prefix == 1) {
+    if (opcode_map == 3 and (opcode == 0x06 or opcode == 0x46) and prefix == 1) {
         if (start_pos + 4 >= bytes.len) return .{};
         var pos = start_pos + 4;
         var decoded = DecodedInsn{};
@@ -4512,7 +4518,8 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
             .is_reg_form = decoded.is_reg_form,
             .addr = rm.addr,
         };
-        const permute = decodeVexPermute2x128(vex, pos + 1, modrm, bytes[pos]) orelse return .{};
+        const permute_op: Op = if (opcode == 0x06) .vperm2f128 else .vperm2i128;
+        const permute = decodeVexPermute2x128(vex, pos + 1, permute_op, modrm, bytes[pos]) orelse return .{};
         return withMemoryOperand(permute, decoded);
     }
 

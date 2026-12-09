@@ -807,8 +807,8 @@ pub fn decodeTwoByte(bytes: []const u8, pos: *usize, rex_r: bool, rex_x: bool, r
         return decoded;
     }
 
-    if (opcode2 == 0x64 or opcode2 == 0x65 or opcode2 == 0x66 or opcode2 == 0x74) {
-        // PCMPGTB/W/D and PCMPEQB have SSE2 XMM encodings only with 66. The
+    if (opcode2 == 0x64 or opcode2 == 0x65 or opcode2 == 0x66 or opcode2 == 0x74 or opcode2 == 0x75) {
+        // PCMPGTB/W/D and PCMPEQB/W have SSE2 XMM encodings only with 66. The
         // legacy destination is also the first source; their unprefixed MMX
         // forms remain outside the XMM executor.
         if (!has_66 or has_f2 or has_f3 or pos.* >= bytes.len) return .{};
@@ -819,6 +819,7 @@ pub fn decodeTwoByte(bytes: []const u8, pos: *usize, rex_r: bool, rex_x: bool, r
             0x65 => .vpcmpgtw,
             0x66 => .vpcmpgtd,
             0x74 => .vpcmpeqb,
+            0x75 => .vpcmpeqw,
             else => unreachable,
         };
         decoded.xmm_dst = @intFromEnum(rm.reg);
@@ -886,14 +887,16 @@ pub fn decodeTwoByte(bytes: []const u8, pos: *usize, rex_r: bool, rex_x: bool, r
     }
 
     if (opcode2 == 0x70) {
-        // PSHUFD: 66 0F 70 /r ib. This decoded as a NOP three bytes past the
-        // opcode, so the shuffle never happened and a memory operand resumed
-        // inside its own displacement. MinGW's libstdc++ is built without
-        // AVX, and its basic_filebuf move constructor swaps its buffer
-        // pointers with exactly this instruction. PSHUFHW/PSHUFLW (F3/F2)
-        // and the MMX PSHUFW stay invalid until they execute.
-        if (!has_66 or has_f2 or has_f3 or pos.* >= bytes.len) return .{};
-        var decoded = DecodedInsn{ .op = .vpshufd, .legacy_sse = true, .size = .bits64 };
+        // The legacy 0F 70 encodings share a ModR/M and imm8 layout. The
+        // mandatory prefix selects PSHUFD (66), PSHUFHW (F3), or PSHUFLW
+        // (F2); the unprefixed MMX PSHUFW form is not part of this XMM path.
+        if ((has_f2 and has_f3) or (has_66 and (has_f2 or has_f3)) or
+            (!has_66 and !has_f2 and !has_f3) or pos.* >= bytes.len) return .{};
+        var decoded = DecodedInsn{
+            .op = if (has_f2) .vpshuflw else if (has_f3) .vpshufhw else .vpshufd,
+            .legacy_sse = true,
+            .size = .bits64,
+        };
         const rm = readModRM(&decoded, bytes, pos, rex_r, rex_x, rex_b, .bits64);
         decoded.xmm_dst = @intFromEnum(rm.reg);
         if (decoded.is_reg_form) {
@@ -1102,6 +1105,36 @@ pub fn decodeTwoByte(bytes: []const u8, pos: *usize, rex_r: bool, rex_x: bool, r
 }
 
 pub fn decodeThreeByte(bytes: []const u8, pos: *usize, rex_r: bool, rex_x: bool, rex_b: bool, rex_w: bool, has_66: bool, has_f2: bool, has_f3: bool, opcode: u8) DecodedInsn {
+    // Legacy SSE4.2 string/index forms. The operation tag is shared with
+    // VPCMPISTRI because the executor is common; the explicit-length form
+    // is distinguished by `pcmp_explicit_length`.
+    if (opcode == 0x3A and has_66 and !has_f2 and !has_f3 and pos.* < bytes.len) {
+        const opcode3 = bytes[pos.*];
+        if (opcode3 == 0x61 or opcode3 == 0x63) {
+            pos.* += 1;
+            if (pos.* >= bytes.len) return .{};
+            var decoded = DecodedInsn{
+                .op = .vpcmpistri,
+                .size = if (rex_w) .bits64 else .bits32,
+                .legacy_sse = true,
+                .pcmp_explicit_length = opcode3 == 0x61,
+            };
+            const rm = readModRM(&decoded, bytes, pos, rex_r, rex_x, rex_b, .bits64);
+            decoded.xmm_src = @intFromEnum(rm.reg);
+            if (decoded.is_reg_form) {
+                decoded.xmm_src2 = addressing.rmVectorIndex(rm.addr);
+            } else {
+                decoded.addr = rm.addr;
+            }
+            if (pos.* >= bytes.len) return .{};
+            decoded.imm = bytes[pos.*];
+            pos.* += 1;
+            decoded.uses_imm = true;
+            decoded.len = @intCast(pos.*);
+            return decoded;
+        }
+    }
+
     if (opcode == 0x38 and has_f2 and !has_f3 and pos.* < bytes.len) {
         const opcode3 = bytes[pos.*];
         if (opcode3 == 0xF0 or opcode3 == 0xF1) {

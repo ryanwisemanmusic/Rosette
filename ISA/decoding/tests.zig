@@ -48,6 +48,13 @@ test "legacy MOV decodes the register form used by the Windows message loop" {
     try std.testing.expect(decoded.is_reg_form);
 }
 
+test "prefixed short conditional branch length includes ignored REP prefix" {
+    const decoded = legacy.decodeLegacyInstruction(&.{ 0xF2, 0x75, 0xEF }, .long64);
+    try std.testing.expectEqual(types.Op.jcc_rel8, decoded.op);
+    try std.testing.expectEqual(@as(u8, 3), decoded.len);
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(i64, -17))), decoded.addr);
+}
+
 // The two VEX prefixes are not two instruction sets. A two-byte VEX is exactly
 // a three-byte VEX with R unextended, X and B unused, the 0F map and W=0 — so
 // `C5 b …` and `C4 E1 (b & 0x7F) …` must decode to the same instruction, and
@@ -551,6 +558,38 @@ test "VPSHUFLW and VPSHUFHW decode in both VEX forms" {
     // would turn malformed bytes into a valid instruction with a phantom
     // source register.
     try std.testing.expectEqual(types.Op.invalid, vex.decodeVex2(&[_]u8{ 0xC5, 0xF3, 0x70, 0xC1, 0x1B }, 0).op);
+}
+
+test "legacy PSHUFLW and PSHUFHW decode their mandatory prefixes and imm8" {
+    const low_bytes = [_]u8{ 0xF2, 0x0F, 0x70, 0xC8, 0x00 };
+    const high_bytes = [_]u8{ 0xF3, 0x0F, 0x70, 0xC8, 0x1B };
+    const low = legacy.decodeLegacyInstruction(&low_bytes, .long64);
+    const high = legacy.decodeLegacyInstruction(&high_bytes, .long64);
+
+    try std.testing.expectEqual(types.Op.vpshuflw, low.op);
+    try std.testing.expectEqual(types.Op.vpshufhw, high.op);
+    try std.testing.expect(low.legacy_sse and high.legacy_sse);
+    try std.testing.expectEqual(@as(u8, 1), low.xmm_dst);
+    try std.testing.expectEqual(@as(u8, 0), low.xmm_src);
+    try std.testing.expectEqual(@as(u64, 0), low.imm);
+    try std.testing.expectEqual(@as(u64, 0x1B), high.imm);
+    try std.testing.expectEqual(@as(u8, 5), low.len);
+    try std.testing.expectEqual(@as(u8, 5), high.len);
+
+    // The unprefixed form is MMX PSHUFW, which this XMM runtime does not
+    // admit; conflicting mandatory prefixes are reserved here as well.
+    try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&.{ 0x0F, 0x70, 0xC8, 0x00 }, .long64).op);
+    try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&.{ 0x66, 0xF2, 0x0F, 0x70, 0xC8, 0x00 }, .long64).op);
+    try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&.{ 0xF2, 0x0F, 0x70, 0xC8 }, .long64).op);
+}
+
+test "INT 29h decodes as the Windows fast-fail boundary only in long mode" {
+    const decoded = legacy.decodeLegacyInstruction(&.{ 0xCD, 0x29 }, .long64);
+    try std.testing.expectEqual(types.Op.windows_fast_fail, decoded.op);
+    try std.testing.expectEqual(@as(u64, 0x29), decoded.imm);
+    try std.testing.expectEqual(@as(u8, 2), decoded.len);
+    try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&.{ 0xCD, 0x2E }, .long64).op);
+    try std.testing.expectEqual(types.Op.invalid, legacy.decodeLegacyInstruction(&.{ 0xCD, 0x29 }, .protected).op);
 }
 
 test "VMASKMOV and VPALIGNR decode their distinct VEX operand roles" {
