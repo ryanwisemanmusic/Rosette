@@ -896,6 +896,8 @@ const min_max_maxps = @import("MIN-MAX/MAXPS.zig");
 const min_max_minpd = @import("MIN-MAX/MINPD.zig");
 const min_max_minps = @import("MIN-MAX/MINPS.zig");
 const set_monitor = @import("SET/MONITOR.zig");
+const set_monitorx = @import("SET/MONITORX.zig");
+const set_mwaitx = @import("SET/MWAITX.zig");
 const set_umonitor = @import("SET/UMONITOR.zig");
 const set_stac = @import("SET/STAC.zig");
 const set_stc = @import("SET/STC.zig");
@@ -1663,6 +1665,8 @@ pub const documented_reference_mnemonics = [_][]const u8{
     "PMINUD",
     "PMINUQ",
     "MONITOR",
+    "MONITORX",
+    "MWAITX",
     "UMONITOR",
     "STAC",
     "STC",
@@ -2811,6 +2815,8 @@ pub const tables = blk: {
         entry(min_max_minpd.family, min_max_minpd.path, min_max_minpd.source),
         entry(min_max_minps.family, min_max_minps.path, min_max_minps.source),
         entry(set_monitor.family, set_monitor.path, set_monitor.source),
+        entry(set_monitorx.family, set_monitorx.path, set_monitorx.source),
+        entry(set_mwaitx.family, set_mwaitx.path, set_mwaitx.source),
         entry(set_umonitor.family, set_umonitor.path, set_umonitor.source),
         entry(set_stac.family, set_stac.path, set_stac.source),
         entry(set_stc.family, set_stc.path, set_stc.source),
