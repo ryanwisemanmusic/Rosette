@@ -1,0 +1,21 @@
+schema_version = 1
+name = "V_DOT4_U32_U8"
+source_isa = "amd_gfx10_3"
+target_isa = "metal_msl"
+format = "VOP3P"
+opcode = "0x017"
+category = "dot_product"
+operands = ["VDST:u8 (VGPR destination)", "SRC0:u9 (source operand code)", "SRC1:u9 (source operand code)", "SRC2:u9 (source operand code)"]
+reads = ["SRC0", "SRC1", "SRC2"]
+writes = ["VDST"]
+side_effects = []
+encoding = "word0[31:23]=0b110011001; OP=word0[22:16](u7); NEG_HI=word0[10:8]; OP_SEL=word0[13:11]; OP_SEL_HI2=word0[14]; CLAMP=word0[15]; VDST=word0[7:0]; word1 SRC0=bits[8:0], SRC1=bits[17:9], SRC2=bits[26:18], OP_SEL_HI01=bits[28:27], NEG=bits[31:29]"
+semantic = "Multiply four corresponding unsigned byte elements, sum the products, and add the unsigned 32-bit accumulator."
+lowering = "decoder_only"
+classified_in_this_pass = true
+validation = ["AMD RDNA 2 Shader ISA VOP3P opcode and format tables", "LLVM AMDGPU GFX10 VOP3P instruction definitions"]
+source_shape = "u8x4_to_u32"
+source_count = 3
+modifier_fields = ["NEG_HI", "OP_SEL", "OP_SEL_HI2", "CLAMP", "OP_SEL_HI01", "NEG"]
+required_features = ["dot2_instructions"]
+profile = "gfx10_3"
