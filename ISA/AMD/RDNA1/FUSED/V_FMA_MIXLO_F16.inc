@@ -1,0 +1,21 @@
+schema_version = 1
+name = "V_FMA_MIXLO_F16"
+source_isa = "amd_gfx10_1"
+target_isa = "metal_msl"
+format = "VOP3P"
+opcode = "0x021"
+category = "mixed_width_fused_multiply_add"
+operands = ["VDST:u8 (VGPR destination)", "SRC0:u9 (source operand code)", "SRC1:u9 (source operand code)", "SRC2:u9 (source operand code)"]
+reads = ["SRC0", "SRC1", "SRC2"]
+writes = ["VDST"]
+side_effects = ["floating_point_mode_sensitive"]
+encoding = "word0[31:23]=0b110011001; OP=word0[22:16](u7); NEG_HI=word0[10:8]; OP_SEL=word0[13:11]; OP_SEL_HI2=word0[14]; CLAMP=word0[15]; VDST=word0[7:0]; word1 SRC0=bits[8:0], SRC1=bits[17:9], SRC2=bits[26:18], OP_SEL_HI01=bits[28:27], NEG=bits[31:29]"
+semantic = "Perform fused multiply-add using the packed-mix source selection rules and write the low binary16 destination."
+lowering = "decoder_only"
+classified_in_this_pass = true
+validation = ["AMD RDNA Shader ISA VOP3P opcode and format tables", "LLVM AMDGPU GFX10 VOP3P instruction definitions"]
+source_shape = "mixed_to_f16_low"
+source_count = 3
+modifier_fields = ["NEG_HI", "OP_SEL", "OP_SEL_HI2", "CLAMP", "OP_SEL_HI01", "NEG"]
+required_features = []
+profile = "gfx10_1"
