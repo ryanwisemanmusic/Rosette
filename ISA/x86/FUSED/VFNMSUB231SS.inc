@@ -3,7 +3,7 @@ source_isa = "x86"
 target_isa = "arm64_neon"
 x86_table = "FUSED/VFNMSUB231SS.inc"
 x86_handler = "x86_vfnmsub231ss"
-neon_lowering = "arm64_vfnmsub231ss"
+neon_lowering = "arm64_scalar_fnmsub_s"
 lowering_kind = "arm64_documented_contract"
 
 name = "VFNMSUB231SS"
