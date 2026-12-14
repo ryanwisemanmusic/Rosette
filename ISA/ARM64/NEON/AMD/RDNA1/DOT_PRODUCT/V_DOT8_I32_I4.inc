@@ -1,0 +1,35 @@
+# RDNA1/DOT_PRODUCT/V_DOT8_I32_I4.inc
+# Generated source-specific RDNA-to-ARM64 mapping; this is not executable lowering.
+schema_version = 1
+name = "V_DOT8_I32_I4"
+source_instruction = "V_DOT8_I32_I4"
+source_isa = "amd_gfx10_1"
+source_profile = "gfx10_1"
+source_family = "VOP3P"
+source_opcode = "0x018"
+source_contract_path = "ISA/AMD/RDNA1/DOT_PRODUCT/V_DOT8_I32_I4.inc"
+source_encoding = "word0[31:23]=0b110011001; OP=word0[22:16](u7); NEG_HI=word0[10:8]; OP_SEL=word0[13:11]; OP_SEL_HI2=word0[14]; CLAMP=word0[15]; VDST=word0[7:0]; word1 SRC0=bits[8:0], SRC1=bits[17:9], SRC2=bits[26:18], OP_SEL_HI01=bits[28:27], NEG=bits[31:29]"
+source_operands = ["VDST:u8 (VGPR destination)", "SRC0:u9 (source operand code)", "SRC1:u9 (source operand code)", "SRC2:u9 (source operand code)"]
+source_reads = ["SRC0", "SRC1", "SRC2"]
+source_writes = ["VDST"]
+source_side_effects = []
+source_semantic = "Multiply eight corresponding signed 4-bit elements, sum the products, and add the signed 32-bit accumulator."
+source_shape = "i4x8_to_i32"
+source_count = 3
+source_modifier_fields = ["NEG_HI", "OP_SEL", "OP_SEL_HI2", "CLAMP", "OP_SEL_HI01", "NEG"]
+source_required_features = ["dot1_instructions"]
+target_isa = "arm64"
+target_backend = "compatibility_helper"
+mapping_kind = "compatibility_helper"
+target_operations = ["Extract and sign-extend eight nibbles, multiply, reduce, then add accumulator with i32 wrap"]
+mapping_references = ["https://gpuopen.com/wp-content/uploads/2019/08/RDNA_Shader_ISA_5August2019.pdf", "https://documentation-service.arm.com/static/6245c734b059dc5ff9a8bdab"]
+target_semantic = "Multiply eight corresponding signed 4-bit elements, sum the products, and add the signed 32-bit accumulator."
+preconditions = ["Treat each guest wave lane's packed 32-bit source as independent from adjacent guest lanes.", "Decode and apply all OP_SEL, OP_SEL_HI, NEG, NEG_HI, and CLAMP fields according to the source opcode's exact modifier applicability.", "Preserve guest EXEC predication, destination partial-write behavior, and source lane order.", "For floating-point operations, use the guest rounding, denormal, NaN, signed-zero, and exception rules.", "This per-instruction helper name is a contract only; it is not implemented or dispatched by the current translator.", "This record is a source-specific ARM64 mapping contract; it does not activate a native execution path."]
+semantic_gaps = ["The listed helper/sequence has not been implemented or differentially validated against AMD's GFX10 profile.", "Feature-gated NEON dot instructions may be used only after runtime CPU-feature checks; scalar/vector fallback semantics must remain identical."]
+amx_disposition = "not_selected"
+amx_operation = ""
+amx_contract_paths = []
+amx_reason = "No source-exact AMX plan currently covers this packed operation, its reductions, or modifier fields."
+fallback = "Keep the AMD instruction unlowered until the named helper implements every modifier and edge case, then validate against a source ISA oracle."
+execution_status = "documentation_only_no_runtime_dispatch"
+proof_status = "mapping_contract_not_differentially_proven"
