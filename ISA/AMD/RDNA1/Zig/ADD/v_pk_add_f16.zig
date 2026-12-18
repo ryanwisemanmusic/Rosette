@@ -1,0 +1,10 @@
+pub const name = "V_PK_ADD_F16";
+pub const family = "VOP3P";
+pub const target_isa = "metal_msl";
+pub const profile = "gfx10_1";
+pub const opcode: u16 = 0x00f;
+pub const source_shape = "f16x2";
+pub const source_count: u8 = 2;
+pub const required_features = &.{  };
+pub const source = @embedFile("../../ADD/V_PK_ADD_F16.inc");
+pub const lowering = "decoder_only";
