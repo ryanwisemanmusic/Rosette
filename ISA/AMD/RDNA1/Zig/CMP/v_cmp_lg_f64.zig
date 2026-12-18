@@ -1,0 +1,9 @@
+pub const name = "V_CMP_LG_F64";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x025;
+pub const value_type = "f64";
+pub const predicate = "ordered_not_equal";
+pub const mask_destination = "vcc";
+pub const source = @embedFile("../../CMP/V_CMP_LG_F64.inc");
+pub const lowering = "decoder_only";

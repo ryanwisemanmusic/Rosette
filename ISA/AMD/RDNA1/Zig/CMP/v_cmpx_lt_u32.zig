@@ -1,0 +1,9 @@
+pub const name = "V_CMPX_LT_U32";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x0d1;
+pub const value_type = "u32";
+pub const predicate = "less_than";
+pub const mask_destination = "exec";
+pub const source = @embedFile("../../CMP/V_CMPX_LT_U32.inc");
+pub const lowering = "decoder_only";

@@ -1,0 +1,9 @@
+pub const name = "V_CMPX_O_F64";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x037;
+pub const value_type = "f64";
+pub const predicate = "ordered";
+pub const mask_destination = "exec";
+pub const source = @embedFile("../../CMP/V_CMPX_O_F64.inc");
+pub const lowering = "decoder_only";

@@ -1,0 +1,9 @@
+pub const name = "V_CMP_LT_F32";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x001;
+pub const value_type = "f32";
+pub const predicate = "less_than";
+pub const mask_destination = "vcc";
+pub const source = @embedFile("../../CMP/V_CMP_LT_F32.inc");
+pub const lowering = "decoder_only";

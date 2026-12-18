@@ -1,0 +1,9 @@
+pub const name = "V_CMPX_GT_F16";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x0dc;
+pub const value_type = "f16";
+pub const predicate = "greater_than";
+pub const mask_destination = "exec";
+pub const source = @embedFile("../../CMP/V_CMPX_GT_F16.inc");
+pub const lowering = "decoder_only";

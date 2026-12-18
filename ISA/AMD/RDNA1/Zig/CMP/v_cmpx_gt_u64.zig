@@ -1,0 +1,9 @@
+pub const name = "V_CMPX_GT_U64";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x0f4;
+pub const value_type = "u64";
+pub const predicate = "greater_than";
+pub const mask_destination = "exec";
+pub const source = @embedFile("../../CMP/V_CMPX_GT_U64.inc");
+pub const lowering = "decoder_only";

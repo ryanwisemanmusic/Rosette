@@ -1,0 +1,9 @@
+pub const name = "V_CMP_T_U64";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x0e7;
+pub const value_type = "u64";
+pub const predicate = "always_true";
+pub const mask_destination = "vcc";
+pub const source = @embedFile("../../CMP/V_CMP_T_U64.inc");
+pub const lowering = "decoder_only";

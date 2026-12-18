@@ -1,0 +1,9 @@
+pub const name = "V_CMPX_F_I32";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x090;
+pub const value_type = "i32";
+pub const predicate = "always_false";
+pub const mask_destination = "exec";
+pub const source = @embedFile("../../CMP/V_CMPX_F_I32.inc");
+pub const lowering = "decoder_only";

@@ -1,0 +1,9 @@
+pub const name = "V_CMP_NE_U32";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x0c5;
+pub const value_type = "u32";
+pub const predicate = "not_equal";
+pub const mask_destination = "vcc";
+pub const source = @embedFile("../../CMP/V_CMP_NE_U32.inc");
+pub const lowering = "decoder_only";

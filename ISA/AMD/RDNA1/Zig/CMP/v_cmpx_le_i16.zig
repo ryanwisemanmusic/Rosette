@@ -1,0 +1,9 @@
+pub const name = "V_CMPX_LE_I16";
+pub const family = "VOPC";
+pub const target_isa = "metal_msl";
+pub const opcode: u16 = 0x09b;
+pub const value_type = "i16";
+pub const predicate = "less_or_equal";
+pub const mask_destination = "exec";
+pub const source = @embedFile("../../CMP/V_CMPX_LE_I16.inc");
+pub const lowering = "decoder_only";
