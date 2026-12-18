@@ -1,0 +1,10 @@
+pub const name = "V_PK_MIN_U16";
+pub const family = "VOP3P";
+pub const target_isa = "metal_msl";
+pub const profile = "gfx10_1";
+pub const opcode: u16 = 0x00d;
+pub const source_shape = "u16x2";
+pub const source_count: u8 = 2;
+pub const required_features = &.{  };
+pub const source = @embedFile("../../MIN-MAX/V_PK_MIN_U16.inc");
+pub const lowering = "decoder_only";
