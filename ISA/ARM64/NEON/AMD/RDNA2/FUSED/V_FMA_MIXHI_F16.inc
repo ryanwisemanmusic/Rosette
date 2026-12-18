@@ -1,0 +1,35 @@
+# RDNA2/FUSED/V_FMA_MIXHI_F16.inc
+# Generated source-specific RDNA-to-ARM64 mapping; this is not executable lowering.
+schema_version = 1
+name = "V_FMA_MIXHI_F16"
+source_instruction = "V_FMA_MIXHI_F16"
+source_isa = "amd_gfx10_3"
+source_profile = "gfx10_3"
+source_family = "VOP3P"
+source_opcode = "0x022"
+source_contract_path = "ISA/AMD/RDNA2/FUSED/V_FMA_MIXHI_F16.inc"
+source_encoding = "word0[31:23]=0b110011001; OP=word0[22:16](u7); NEG_HI=word0[10:8]; OP_SEL=word0[13:11]; OP_SEL_HI2=word0[14]; CLAMP=word0[15]; VDST=word0[7:0]; word1 SRC0=bits[8:0], SRC1=bits[17:9], SRC2=bits[26:18], OP_SEL_HI01=bits[28:27], NEG=bits[31:29]"
+source_operands = ["VDST:u8 (VGPR destination)", "SRC0:u9 (source operand code)", "SRC1:u9 (source operand code)", "SRC2:u9 (source operand code)"]
+source_reads = ["SRC0", "SRC1", "SRC2"]
+source_writes = ["VDST"]
+source_side_effects = ["floating_point_mode_sensitive"]
+source_semantic = "Perform fused multiply-add using the packed-mix source selection rules and write the high binary16 destination."
+source_shape = "mixed_to_f16_high"
+source_count = 3
+source_modifier_fields = ["NEG_HI", "OP_SEL", "OP_SEL_HI2", "CLAMP", "OP_SEL_HI01", "NEG"]
+source_required_features = []
+target_isa = "arm64"
+target_backend = "compatibility_helper"
+mapping_kind = "compatibility_helper"
+target_operations = ["ROSETTE_FMA_MIXHI_F16_APPLY_OPSEL_NEG_HI_CLAMP(Vdst, Vs0, Vs1, Vs2)"]
+mapping_references = ["https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf", "https://documentation-service.arm.com/static/6245c734b059dc5ff9a8bdab"]
+target_semantic = "Perform fused multiply-add using the packed-mix source selection rules and write the high binary16 destination."
+preconditions = ["Treat each guest wave lane's packed 32-bit source as independent from adjacent guest lanes.", "Decode and apply all OP_SEL, OP_SEL_HI, NEG, NEG_HI, and CLAMP fields according to the source opcode's exact modifier applicability.", "Preserve guest EXEC predication, destination partial-write behavior, and source lane order.", "For floating-point operations, use the guest rounding, denormal, NaN, signed-zero, and exception rules.", "This per-instruction helper name is a contract only; it is not implemented or dispatched by the current translator.", "This record is a source-specific ARM64 mapping contract; it does not activate a native execution path."]
+semantic_gaps = ["The listed helper/sequence has not been implemented or differentially validated against AMD's GFX10 profile.", "Feature-gated NEON dot instructions may be used only after runtime CPU-feature checks; scalar/vector fallback semantics must remain identical."]
+amx_disposition = "not_selected"
+amx_operation = ""
+amx_contract_paths = []
+amx_reason = "No source-exact AMX plan currently covers this packed operation, its reductions, or modifier fields."
+fallback = "Keep the AMD instruction unlowered until the named helper implements every modifier and edge case, then validate against a source ISA oracle."
+execution_status = "documentation_only_no_runtime_dispatch"
+proof_status = "mapping_contract_not_differentially_proven"
