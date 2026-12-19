@@ -17,6 +17,8 @@ pub const AVX512BF16 = registry.AVX512BF16;
 pub const VAES = registry.VAES;
 pub const SYSTEM = registry.SYSTEM;
 pub const CleoRouter = @import("cleo_routing.zig").CleoRouter;
+pub const rdna = @import("cleo_rdna_routing");
+pub const rdna_executor = @import("cleo_rdna_executor");
 
 pub fn validateAll() void {
     registry.validateAll() catch unreachable;
