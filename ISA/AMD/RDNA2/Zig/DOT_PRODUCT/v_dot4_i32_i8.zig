@@ -1,0 +1,10 @@
+pub const name = "V_DOT4_I32_I8";
+pub const family = "VOP3P";
+pub const target_isa = "metal_msl";
+pub const profile = "gfx10_3";
+pub const opcode: u16 = 0x016;
+pub const source_shape = "i8x4_to_i32";
+pub const source_count: u8 = 3;
+pub const required_features = &.{ "dot1_instructions" };
+pub const source = @embedFile("../../DOT_PRODUCT/V_DOT4_I32_I8.inc");
+pub const lowering = "decoder_only";
