@@ -1,0 +1,9 @@
+name = "dll-win32-comctl32"
+version = "0.1.0-local"
+kind = "windows-dll-surface"
+role = "build-time"
+architectures = ["any"]
+language = "zig"
+
+# This package declares Comctl32 export facts. PE32 calling-convention and
+# guest-memory adaptation remain in src/x86-ASM/win32/common_controls_thunks.zig.
