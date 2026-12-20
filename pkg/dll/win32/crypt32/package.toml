@@ -1,0 +1,9 @@
+name = "dll-win32-crypt32"
+version = "0.1.0-local"
+kind = "windows-dll-surface"
+role = "build-time"
+architectures = ["x86", "x86_64"]
+language = "zig"
+
+# This package owns the DLL identity and PE32 import ABI contracts. The
+# generic PE32 dispatcher and shared guest-memory machinery remain in src/.
