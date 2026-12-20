@@ -1235,6 +1235,14 @@ pub const Op = enum(u16) {
     windows_fast_fail,
     // AVX2 immediate blend of packed 32-bit lanes.
     vpblendd,
+    // AMD CLZERO, which clears the cache line containing RAX. Appended to
+    // preserve every existing operation identity used by decode caches.
+    clzero,
+    // AMD MONITORX/MWAITX pair. These are explicit operations so execution
+    // can validate MONITORX's implicit memory reference and yield cooperatively
+    // at MWAITX without changing the guest's architected register state.
+    monitorx,
+    mwaitx,
 };
 
 fn canonicalMnemonic(op: Op, buffer: *[32]u8) ?[]const u8 {

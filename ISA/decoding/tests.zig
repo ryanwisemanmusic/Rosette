@@ -785,8 +785,9 @@ test "VEX.W selects the operand width wherever x86 says it does" {
         .{ .bytes = &.{ 0xC4, 0xE2, 0xE3, 0xF6, 0xC1 }, .op = .mulx, .size = .bits64 }, // mulx rax, rbx, rcx
         .{ .bytes = &.{ 0xC4, 0xE2, 0x78, 0xF3, 0xDF }, .op = .blsi, .size = .bits32 }, // blsi eax, edi
         .{ .bytes = &.{ 0xC4, 0xE2, 0xF8, 0xF3, 0xDF }, .op = .blsi, .size = .bits64 }, // blsi rax, rdi
-        .{ .bytes = &.{ 0xC4, 0xE2, 0x78, 0xF3, 0xCF }, .op = .blsmsk, .size = .bits32 }, // blsmsk eax, edi
-        .{ .bytes = &.{ 0xC4, 0xE2, 0x78, 0xF3, 0xC7 }, .op = .blsr, .size = .bits32 }, // blsr eax, edi
+        // ModRM reg selects the operation: /1 blsr, /2 blsmsk, /3 blsi (Intel SDM).
+        .{ .bytes = &.{ 0xC4, 0xE2, 0x78, 0xF3, 0xD7 }, .op = .blsmsk, .size = .bits32 }, // blsmsk eax, edi
+        .{ .bytes = &.{ 0xC4, 0xE2, 0x78, 0xF3, 0xCF }, .op = .blsr, .size = .bits32 }, // blsr eax, edi
     };
     for (cases) |case| {
         const decoded = legacy.decodeLegacyInstruction(case.bytes, .long64);

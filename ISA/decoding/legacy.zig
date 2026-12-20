@@ -1669,6 +1669,14 @@ pub fn decodeLegacyInstruction(bytes: []const u8, mode: ExecutionMode) DecodedIn
         has_0f = true;
         var decoded = decodeTwoByte(bytes, &pos, rex_r, rex_x, rex_b, rex_w, has_66, has_f2, has_f3, rex);
         decoded.lock = has_f0;
+        if (decoded.op == .clzero) {
+            decoded.has_0x67 = prefixes.address_size_override;
+            decoded.segment = selectSegment(.explicit_data, .al_ax_eax_rax, prefixes.segment_override);
+        }
+        if (decoded.op == .monitorx) {
+            decoded.has_0x67 = prefixes.address_size_override;
+            decoded.segment = selectSegment(.explicit_data, .al_ax_eax_rax, prefixes.segment_override);
+        }
         return decoded;
     }
 

@@ -96,10 +96,6 @@ fn decodeVexModRm(
     const sib_pos = modrm_pos + 1;
     if (has_sib and sib_pos >= bytes.len) return null;
 
-    // Validate the complete address encoding before using the shared ModR/M
-    // reader. It owns base/index/RIP-relative decoding; this guard preserves
-    // the VEX parser's truncated-input behavior instead of reading past the
-    // supplied instruction bytes.
     const disp_size: usize = if (is_reg_form) 0 else switch (mod) {
         0 => if (rm_code == 5 or (has_sib and (bytes[sib_pos] & 7) == 5)) 4 else 0,
         1 => 1,
@@ -142,11 +138,6 @@ fn evexVIndex(evex: EvexPrefix) u8 {
     return @as(u8, evex.vvvv) | (if (evex.v_prime) @as(u8, 16) else 0);
 }
 
-/// Decode the ModR/M byte following an EVEX prefix with 5-bit register
-/// addressing (R' extends ModRM.reg, B/X extend a register-form ModRM.r/m,
-/// and V' extends vvvv). Addressing metadata is decoded by the shared
-/// readModRM routine so live-register address resolution remains identical to
-/// legacy/VEX instructions. EVEX disp8 is signed and tuple-scaled.
 fn decodeEvexModRm(
     bytes: []const u8,
     pos: *usize,
@@ -217,11 +208,6 @@ fn decodeEvexModRm(
 pub fn decodeVexInstruction(bytes: []const u8) ?DecodedInsn {
     const decoded = decodeVexInstructionImpl(bytes) orelse return null;
 
-    // The compact SIMD constructors preserve the displacement in `addr`,
-    // but some predate DecodedInsn's base/index/RIP-relative fields. Recover
-    // those fields once for all constructor-based VEX forms. Without this,
-    // `vfmadd231ss xmm0,xmm4,[rcx+0xC4]` becomes a read from absolute 0xC4
-    // and can fault during PE startup.
     if (bytes.len == 0 or (bytes[0] != 0xC4 and bytes[0] != 0xC5)) return decoded;
     const vex = decodeVexPrefix(bytes) orelse return decoded;
     const opcode_pos = vex.len;
@@ -341,11 +327,6 @@ fn decodeVexInstructionImpl(bytes: []const u8) ?DecodedInsn {
                     if (!evex.has_66_prefix or evex.w or evex.vector_length != 0 or evex.vvvv != 0 or evex.v_prime) return null;
                     decoded.op = if (evex_modrm.mod == 3) .vmovd_xmm_reg32 else .vmovd_xmm_mem32;
                     decoded.xmm_dst = dst;
-                    // `evexRmIndex` folds EVEX.X in, so it spans 0-31 for a
-                    // vector operand.  This r/m is a GPR, where only EVEX.B
-                    // extends the encoding -- converting the wider value
-                    // would abort on a byte sequence the guest is allowed to
-                    // contain.
                     decoded.src_reg = addressing.rmRegister(rm);
                 },
                 0x7E => {
@@ -432,11 +413,6 @@ fn decodeVexInstructionImpl(bytes: []const u8) ?DecodedInsn {
     const opcode = bytes[pos];
     pos += 1;
 
-    // BMI1/BMI2 use the VEX prefix as a three-operand GPR encoding. They do
-    // not go through the vector ModR/M helper below: doing so would discard
-    // the GPR meaning of ModRM.reg/rm and, for memory operands, the SIB
-    // fields. Keep this path before the SIMD table dispatch so the helper is
-    // also usable by the production C4 decoder below.
     if (decodeVexGprInstruction(bytes, pos, vex, opcode)) |decoded| return decoded;
     if (decodeVexMaskMove(bytes, pos, vex, opcode)) |decoded| return decoded;
 
@@ -473,11 +449,6 @@ fn decodeVexInstructionImpl(bytes: []const u8) ?DecodedInsn {
     // Original 0x0F map (vex.m == 1)
     switch (opcode) {
         0xAE => {
-            // VLDMXCSR/VSTMXCSR: VEX.128.0F.WIG AE /2 and /3. Unlike most
-            // VEX instructions these use the ModR/M reg field as an opcode
-            // extension, not as a vector destination. Keep them in the
-            // unified ISA decoder so generated Xenia code doesn't depend on
-            // an external VEX-to-NEON diagnostic shim.
             const group = modrm_decoded.dst_xmm & 7;
             if (vex.l or vex.vvvv != 0 or vex.has_66_prefix or vex.has_f2_prefix or
                 vex.has_f3_prefix or modrm_decoded.is_reg_form or
@@ -978,12 +949,6 @@ fn decodeVexInstructionImpl(bytes: []const u8) ?DecodedInsn {
 
 /// Helper to construct a DecodedInsn from the decoded VEX operands.
 fn decodeVexReturn(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anytype) ?DecodedInsn {
-    // Most VEX arithmetic and packed-integer instructions are NDS forms:
-    // VEX.vvvv is SRC1 and ModR/M.r/m is SRC2.  Loads, stores, scalar
-    // conversions, and square-root/mask-extract families instead reserve
-    // VEX.vvvv and use only ModR/M.r/m.  Keeping that distinction here makes
-    // every caller's operand fields architecturally meaningful instead of
-    // relying on the executor to guess which register was intended.
     const nds = switch (op_enum) {
         .vpshufb,
         .vphaddw,
@@ -1137,6 +1102,14 @@ fn decodeVexPackedBinaryReturn(vex: VexPrefix, pos: usize, op_enum: Op, modrm: a
         .xmm_src2 = modrm.src_xmm,
         .is_reg_form = modrm.is_reg_form,
         .addr = modrm.addr,
+        .sib_has_index = modrm.memory.sib_has_index,
+        .sib_index_reg = modrm.memory.sib_index_reg,
+        .sib_scale = modrm.memory.sib_scale,
+        .sib_has_base = modrm.memory.sib_has_base,
+        .sib_base_reg = modrm.memory.sib_base_reg,
+        .rip_relative = modrm.memory.rip_relative,
+        .segment = modrm.memory.segment,
+        .has_0x67 = modrm.memory.has_0x67,
         .vector_256 = vex.l,
     };
 }
@@ -1159,11 +1132,6 @@ fn decodeVexReturnImm(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anytype, i
     };
 }
 
-/// Decode the scalar source of VPINSRB/VPINSRW/VPINSRD/VPINSRQ.  These are
-/// NDS instructions, but their ModR/M.r/m operand is a GPR or scalar memory
-/// value rather than a vector.  Keeping the scalar register in `src_reg`
-/// prevents the executor from accidentally reading an XMM register with the
-/// same numeric index.
 fn decodeVexInsertElementReturn(
     vex: VexPrefix,
     pos: usize,
@@ -1331,13 +1299,6 @@ fn decodeVexUnaryImmReturn(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anyty
     };
 }
 
-/// VROUNDPS/VROUNDPD take one source, the r/m operand; VEX.vvvv is
-/// reserved (1111b, which reads as register 0). The executors read the
-/// source from `xmm_src2`, the r/m slot of the three-operand forms, so it
-/// names the r/m register too. Leaving it at 0 made every executor round
-/// xmm0 instead: Xenia's `vrfin` in Halo 3's clear-colour packer returned
-/// the scalar left in xmm0, (2^bits - 1, 0, 0, 0), so the HDR target
-/// cleared to pure red and the normal buffer to 0x3FF.
 fn decodeVexRoundPackedReturn(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anytype, imm: u8) ?DecodedInsn {
     var decoded = decodeVexUnaryImmReturn(vex, pos, op_enum, modrm, imm) orelse return null;
     decoded.xmm_src2 = decoded.xmm_src;
@@ -1581,12 +1542,6 @@ fn decodeVex3Load(bytes: []const u8, start_pos: usize, vex: VexPrefix, op: Op) ?
     return decoded;
 }
 
-/// VEX.128.66.0F3A.W0 17 /r ib -- `vextractps r/m32, xmm, imm8`.
-///
-/// The destination is the r/m operand and may be either a GPR or a 32-bit
-/// memory location; the executor picks between `dst_reg` and `addr` on
-/// `is_reg_form`.  Only the register form names a register, so only the
-/// register form may read one out of the r/m field.
 fn decodeVex3ExtractPs(bytes: []const u8, start_pos: usize, vex: VexPrefix) ?DecodedInsn {
     if (start_pos + 4 > bytes.len or vex.l or vex.w or !vex.has_66_prefix or vex.vvvv != 0) return null;
     var decoded = DecodedInsn{ .op = .vextractps, .size = .bits32 };
@@ -1689,12 +1644,6 @@ fn decodeVex3String(bytes: []const u8, start_pos: usize, vex: VexPrefix) ?Decode
     return decoded;
 }
 
-/// Decode the AVX 128-bit lane insertion/extraction pair. These instructions
-/// use the ModR/M fields in the opposite direction from the generic
-/// three-operand helper: VEXTRACT* takes its source from ModRM.reg and writes
-/// ModRM.r/m, while VINSERT* writes ModRM.reg and reads ModRM.r/m plus
-/// VEX.vvvv. Keeping this explicit prevents a valid instruction from being
-/// decoded with swapped source and destination vectors.
 fn decodeVexLane128(vex: VexPrefix, pos: usize, op_enum: Op, modrm: anytype, imm: u8) ?DecodedInsn {
     if (!vex.l or !vex.has_66_prefix or vex.w) return null;
     return switch (op_enum) {
@@ -1744,13 +1693,6 @@ fn decodeVexMinPositionReturn(vex: VexPrefix, pos: usize, modrm: anytype) ?Decod
     };
 }
 
-/// Carry the memory operand that `readModRM` recorded in `memory` (base,
-/// index, scale, RIP-relative, segment) onto an instruction built by one of
-/// the constructor-style helpers below, which only know the displacement.
-/// Without it the executor resolves `[r13+0x168]` as the absolute address
-/// 0x168: Xenia's `vperm2f128 ymm1, ymm1, [r13+0x168], 2` read zeros instead
-/// of its tessellation shader handles, and every VINSERTF128/VEXTRACTF128
-/// memory form addressed through a register did the same.
 fn withMemoryOperand(result: DecodedInsn, memory: DecodedInsn) DecodedInsn {
     var d = result;
     if (d.is_reg_form) return d;
@@ -1888,11 +1830,6 @@ fn decodeVexMaskMove(
     return decoded;
 }
 
-/// Decode VMOVMSKPS/VMOVMSKPD, whose ModR/M.reg field names the GPR
-/// destination and whose ModR/M.r/m field names the XMM/YMM source. The
-/// VEX.vvvv field is reserved and must carry the encoded all-ones value.
-/// Keeping this in a shared helper prevents the production C5 and C4 paths
-/// from drifting apart again.
 fn decodeVexFloatMoveMask(
     bytes: []const u8,
     modrm_pos: usize,
@@ -1916,11 +1853,6 @@ fn decodeVexFloatMoveMask(
     return decoded;
 }
 
-/// Decode the packed single/double conversion family at 0x5A. These are
-/// unary VEX forms: VEX.vvvv is reserved, ModR/M.reg is the destination, and
-/// ModR/M.r/m is the sole source. The source and destination widths differ
-/// for the L=1 encodings, so keep the vector-length bit on the decoded
-/// instruction instead of routing these through the ordinary NDS helper.
 fn decodeVexPackedFloatConvert(
     bytes: []const u8,
     modrm_pos: usize,
@@ -2289,17 +2221,6 @@ fn decodeVexConvertPsToPh(vex: VexPrefix, pos: usize, modrm: anytype, imm: u8) ?
     };
 }
 
-/// Decodes every legacy general-purpose MOV encoding that is valid in long
-/// mode: ModR/M register/memory forms, opcode-embedded immediates, Group 11
-/// immediates, and moffs accumulator forms. All forms share the same prefix,
-/// register, SIB, and displacement machinery above.
-/// C5 is a compressed spelling of C4 with VEX.X and VEX.B set, map 0F and
-/// W clear, and Rosette decodes the two through separate tables. Every form
-/// one table knew and the other did not decoded as invalid depending only on
-/// which prefix the assembler picked: the 2026-09-14 run died on
-/// `vmovntps %ymm0, mem` in its two-byte spelling, in Xenia's vastcpy on the
-/// GPU command thread. When the two-byte table has no entry, the three-byte
-/// table is asked about the same instruction re-spelled.
 pub fn decodeVex2(bytes: []const u8, start_pos: usize) DecodedInsn {
     const decoded = decodeVex2Table(bytes, start_pos);
     if (decoded.op != .invalid or start_pos + 3 > bytes.len) return decoded;
@@ -2359,11 +2280,6 @@ fn decodeVex2Table(bytes: []const u8, start_pos: usize) DecodedInsn {
     }
     if (start_pos + 3 >= bytes.len) return .{};
 
-    // VMOVSS/VMOVSD xmm1, xmm2, xmm3 (VEX.LIG.F3/F2.0F 10 and 11, register
-    // form) merge two sources: the low element from one register and the
-    // rest of the lane from VEX.vvvv. Xenia's JIT emits it for scalar
-    // assignment, and it decoded as invalid; see
-    // `guest_jit_corpus.txt` in the ELF processor for every such form.
     if ((opcode == 0x10 or opcode == 0x11) and (prefix == 2 or prefix == 3) and
         !vector_256 and bytes[start_pos + 3] >= 0xC0)
     {
@@ -2455,11 +2371,6 @@ fn decodeVex2Table(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VUNPCKLPS/VUNPCKHPS and VUNPCKLPD/VUNPCKHPD are NDS forms:
-    // VEX.vvvv supplies the first source and ModRM.r/m supplies the second.
-    // Keep these explicit in the production C5 path; the shared table decoder
-    // already knows the family, but legacy.zig reaches this entry point for
-    // guest execution.
     if ((opcode == 0x14 or opcode == 0x15) and (prefix == 0 or prefix == 1)) {
         var decoded = DecodedInsn{ .vector_256 = vector_256 };
         var pos = start_pos + 3;
@@ -2545,11 +2456,6 @@ fn decodeVex2Table(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VPACKSSWB/VPACKUSWB/VPACKSSDW: VEX.NDS.128/256.66.0F
-    // 63/67/6B /r. These are three-operand packed narrowing operations;
-    // VEX.vvvv supplies the first source and ModR/M.r/m the second. Keep the
-    // whole family together so the short C5 form stays symmetric with the
-    // production C4 decoder below.
     if ((opcode == 0x63 or opcode == 0x67 or opcode == 0x6B) and prefix == 1) {
         var decoded = DecodedInsn{ .vector_256 = vector_256 };
         var pos = start_pos + 3;
@@ -2727,25 +2633,6 @@ fn decodeVex2Table(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VSQRTPS/PD and VSQRTSS/SD: VEX.128/256.[66/F3/F2].0F.WIG 51 /r.
-    // Scalar forms merge the upper 96/64 bits from VEX.vvvv. Packed forms
-    // have a single r/m source, but retaining vvvv here keeps the decoded
-    // shape uniform and makes malformed/reserved encodings diagnosable.
-    // VCMPPS/VCMPPD/VCMPSS/VCMPSD: VEX.0F C2 /r ib. Three operands plus a
-    // comparison predicate in the immediate. Xenia's backend emits these for
-    // every float comparison that produces a mask rather than flags, so a
-    // missing arm here is a SIGILL in the middle of generated code — and that
-    // SIGILL cascades: the emulator's own exception handler looks up a guest
-    // function for a host PC inside its JIT cache, finds none, and dereferences
-    // the null, so the crash it reports is nowhere near the cause.
-    // VCVTDQ2PS / VCVTPS2DQ / VCVTTPS2DQ: VEX.0F 5B /r. Two operands; the
-    // prefix chooses the direction and, for F3, truncation instead of the
-    // current rounding mode. Xenia emits the truncating form for float-to-int
-    // conversion, which is the one that was missing.
-    // VRCPPS/VRCPSS (0F 53) and VRSQRTPS/VRSQRTSS (0F 52): approximate
-    // reciprocal and reciprocal square root. No prefix is the packed form
-    // (two operands); F3 is the scalar form, which is three-operand — the
-    // upper lanes of the destination come from VEX.vvvv, not from the source.
     if ((opcode == 0x52 or opcode == 0x53) and (prefix == 0 or prefix == 2)) {
         const scalar = prefix == 2;
         if (scalar and vector_256) return .{};
@@ -2872,13 +2759,6 @@ fn decodeVex2Table(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VPEXTRW: VEX.128.66.0F.W0 C5 /r ib (Op/En RMI). ModRM.reg is the
-    // destination GPR and ModRM.r/m the source XMM, register-only - the
-    // reverse of the 0F3A 15 form, whose r/m is the destination. Reading it
-    // the 0F3A way wrote the extracted word into whatever GPR shared the
-    // source's number: `vpextrw eax, xmm4, n` zeroed rsp, and on 2026-09-21
-    // that retired Halo 3's RENDER thread mid campaign load while it held
-    // the lock MAIN_THREAD then waited on forever.
     if (opcode == 0xC5 and !vector_256 and prefix == 1 and mask_vex.vvvv == 0) {
         var decoded = DecodedInsn{ .op = .vpextrw, .size = .bits16 };
         var pos = start_pos + 3;
@@ -3197,15 +3077,6 @@ fn decodeVex2Table(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VPSHUFB is VEX.128.66.0F38.WIG 00 /r, and the *0F38* map is the whole
-    // point: a two-byte VEX prefix has no map field, so it can only ever
-    // encode the 0F map and cannot express this instruction at all. Decoding
-    // `C5 <c> 00` as VPSHUFB claimed an encoding that does not exist, turning
-    // a byte sequence that is not an instruction into a vector shuffle — and
-    // it consumed an immediate the real instruction does not have, so it also
-    // reported the wrong length. The three-byte path decodes the genuine
-    // encoding; nothing belongs here.
-
     // VPSHUFD: VEX.NDS.LIG.66.0F.WIG 70 /r ib (already handled above, keeping for reference)
 
     // Immediate-count packed shifts: /2 and /3 shift right, /6 and /7
@@ -3216,11 +3087,6 @@ fn decodeVex2Table(bytes: []const u8, start_pos: usize) DecodedInsn {
         const is_mem = bytes[pos] < 0xC0;
         const rm = readModRM(&decoded, bytes, &pos, rex_r, false, false, .bits64);
         const group = (@intFromEnum(rm.reg) & 0x07);
-        // Group 4 is PSRAW/PSRAD. It was not merely rejected here: the opcode
-        // table below mapped everything that was not group 2 to the *left*
-        // shift, so admitting group 4 without fixing that would have decoded an
-        // arithmetic right shift as a logical left shift. Both halves move
-        // together. 0x73 (quadword) has no arithmetic form in AVX/AVX2.
         if (group != 2 and group != 3 and group != 4 and group != 6 and group != 7) return .{};
         if (group == 4 and opcode == 0x73) return .{};
         decoded.xmm_dst = @truncate((~vex >> 3) & 0x0F);
@@ -3775,22 +3641,6 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VUCOMISS/VUCOMISD (VEX.LIG.0F.WIG 2E) and VCOMISS/VCOMISD (…2F).
-    //
-    // The two-byte VEX form of these was already decoded; the three-byte form
-    // was not, and the three-byte form is exactly the one a register above
-    // xmm7 forces. Xenia's backend emits `vucomisd xmm8, xmm8; setp bl; test
-    // bl, bl; jne …` as its NaN check, which encodes as `C4 41 79 2E C0` — a
-    // three-byte VEX purely because REX.B is needed — so every float
-    // comparison the JIT allocated into a high register decoded as invalid.
-    //
-    // Which of the four this is comes from the prefix, not the opcode: no
-    // prefix is the single-precision form, 66 the double. Opcode 2F is the
-    // ordered compare, which differs from 2E only in raising an invalid-
-    // operation exception on a quiet NaN. Rosette does not raise guest FP
-    // exceptions and both set the same flags from the same comparison, so 2F
-    // is decoded as its unordered counterpart rather than given a distinct
-    // opcode that would behave identically.
     if (opcode_map == 1 and (opcode == 0x2E or opcode == 0x2F) and
         (prefix == 0 or prefix == 1) and (vex_control & 0x78) == 0x78)
     {
@@ -3898,11 +3748,6 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VSHUFPD: VEX.NDS.128/256.66.0F.WIG C6 /r ib. Keep the three-byte
-    // production path symmetric with decodeVex2: Xenia can reach this form
-    // when register allocation needs an extended XMM register, and leaving
-    // it out turns an otherwise valid packed-double shuffle into an invalid
-    // instruction at runtime.
     if (opcode_map == 1 and opcode == 0xC6 and prefix == 1) {
         var decoded = DecodedInsn{ .op = .vshufpd, .vector_256 = vector_256 };
         var pos = start_pos + 4;
@@ -4008,13 +3853,6 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VCMPPS/VCMPPD/VCMPSS/VCMPSD, three-byte form. Same instruction, the
-    // encoding a register above xmm7 forces.
-    // Immediate-count packed shifts, three-byte form: VEX.128.66.0F 71/72/73
-    // /2 /3 /6 /7 ib. These are *group* opcodes — ModRM.reg selects the
-    // instruction rather than naming a register — and VEX.vvvv is the
-    // destination with ModRM.r/m the source, which is why a source above xmm7
-    // needs REX.B and therefore this encoding.
     if (opcode_map == 1 and prefix == 1 and
         (opcode == 0x71 or opcode == 0x72 or opcode == 0x73))
     {
@@ -4023,11 +3861,6 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         const is_mem = bytes[pos] < 0xC0;
         const rm = readModRM(&decoded, bytes, &pos, rex_r, rex_x, rex_b, .bits64);
         const group = @intFromEnum(rm.reg) & 0x07;
-        // Group 4 is PSRAW/PSRAD. It was not merely rejected here: the opcode
-        // table below mapped everything that was not group 2 to the *left*
-        // shift, so admitting group 4 without fixing that would have decoded an
-        // arithmetic right shift as a logical left shift. Both halves move
-        // together. 0x73 (quadword) has no arithmetic form in AVX/AVX2.
         if (group != 2 and group != 3 and group != 4 and group != 6 and group != 7) return .{};
         if (group == 4 and opcode == 0x73) return .{};
         decoded.xmm_dst = @truncate((~vex_control >> 3) & 0x0F);
@@ -4567,11 +4400,6 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VMOVQ xmm, xmm/m64 uses the F3 form of opcode 7E. Some Xenia-generated
-    // code emits the long VEX spelling with L=1 even though the architectural
-    // result is still a 128-bit XMM value. Treat the vector-length bit as
-    // irrelevant for this scalar move rather than rejecting an otherwise
-    // valid load at a high-register/SIB boundary.
     if (opcode_map == 1 and opcode == 0x7E and prefix == 2 and
         !rex_w and vex.vvvv == 0)
     {
@@ -4757,17 +4585,6 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VPMAXSD: VEX.NDS.128/256.66.0F38.W0 3D /r. This is the AVX/AVX2
-    // instruction emitted by Xenia at the reported fault address. The generic
-    // VEX decoder knows the 0F38 opcode, but the legacy dispatch path reaches
-    // this low-level decoder directly, so it must be covered here as well.
-    // Packed integer min/max and VPMULLD, VEX.128/256.66.0F38.WIG 38..40 /r.
-    //
-    // Only 0x3D (VPMAXSD) was decoded here. The other seven had `Op` members and
-    // a complete table in `decodeVexMap38` — which `decodeVex3` never calls, so
-    // production never saw it. That is the same shape as the earlier C5/C4 gap:
-    // a second opcode table that looks like coverage and is not reachable.
-    // `VPMINSD` (0x39) is what Xenia's shader translator raised SIGILL on.
     if (opcode_map == 2 and opcode >= 0x38 and opcode <= 0x40 and prefix == 1 and !rex_w) {
         var decoded = DecodedInsn{ .vector_256 = vector_256 };
         var pos = start_pos + 4;
@@ -4797,13 +4614,6 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VPEXTRB/W/D/Q: VEX.NDD.LIG.66.0F3A.W0 14/15/16, W1 16 /r ib
-    // ModRM.reg is the source XMM (VEX.R extends); ModRM.r/m is the
-    // destination GPR or memory (VEX.B extends). VEX.L must be 0 and
-    // VEX.vvvv reserved (1111b). VPEXTRQ is the W1 form of opcode 16;
-    // opcode 17 is EXTRACTPS and B/W/D use W0.
-    // Xbyak emits these for byte/word/dword/qword lane extraction in
-    // JIT-generated code.
     if (opcode_map == 3 and (opcode == 0x14 or opcode == 0x15 or opcode == 0x16 or opcode == 0x17) and prefix == 1) {
         if (vector_256 or (vex_control & 0x78) != 0x78) return .{};
         const w_ok = if (opcode == 0x16) true else !rex_w;
@@ -4872,11 +4682,6 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VBLENDVPS/VBLENDVPD/VPBLENDVB: VEX.NDS.128/256.66.0F3A.W0 4A/4B/4C /r ib
-    // RVMR encoding: ModRM.reg = DEST, VEX.vvvv = SRC1, ModRM.r/m = SRC2,
-    // and the MASK register is encoded in bits[7:4] of the imm8 (imm8[3:0]
-    // ignored). VEX.W must be 0 (otherwise #UD). Xbyak emits these for
-    // HIR select/blend operations in JIT-generated code.
     if (opcode_map == 3 and (opcode == 0x4A or opcode == 0x4B or opcode == 0x4C) and prefix == 1) {
         if (rex_w) return .{};
 
@@ -4907,17 +4712,6 @@ pub fn decodeVex3(bytes: []const u8, start_pos: usize) DecodedInsn {
         return decoded;
     }
 
-    // VPINSRD/VPINSRQ: VEX.128.66.0F3A.W0/W1 22 /r ib. One opcode; VEX.W
-    // picks the dword or the qword form, exactly as it picks VPEXTRD/VPEXTRQ
-    // at 0F3A 16. VPINSRW is VEX.66.0F C4 and is decoded with map 1.
-    //
-    // This used to read 22 as VPINSRD whatever W said, and took 0F3A 23 and
-    // 2A - neither of which is a VEX instruction - for VPINSRQ and VPINSRW.
-    // Xenia's libstdc++ deque erase rebuilds an iterator with
-    // `vpinsrq xmm1, xmm1, rbx, 1`; as a dword insert into lane 1 it left the
-    // block-start pointer where the node pointer belongs, and the next erase
-    // of Vulkan's pending-fence deque walked the heap into a stack guard:
-    // the 2026-10-03 campaign-launch crash.
     if (opcode_map == 3 and opcode == 0x22 and prefix == 1 and !vector_256) {
         var decoded = DecodedInsn{ .vector_256 = vector_256 };
         var pos = start_pos + 4;

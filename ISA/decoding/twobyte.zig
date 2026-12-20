@@ -168,6 +168,34 @@ pub fn decodeTwoByte(bytes: []const u8, pos: *usize, rex_r: bool, rex_x: bool, r
         return d;
     }
 
+    if (opcode2 == 0x01 and !has_66 and !has_f2 and !has_f3 and pos.* < bytes.len and bytes[pos.*] == 0xFC) {
+        // CLZERO is the fixed 0F 01 FC form. Its implicit address is held in
+        // RAX (or EAX with address-size override); execution writes the guest
+        // cache line through the normal mapped-memory model.
+        pos.* += 1;
+        d.op = .clzero;
+        d.len = @intCast(pos.*);
+        return d;
+    }
+
+    if (opcode2 == 0x01 and !has_66 and !has_f2 and !has_f3 and pos.* < bytes.len and bytes[pos.*] == 0xFA) {
+        // AMD MONITORX is the fixed, no-ModR/M 0F 01 FA encoding. Its
+        // implicit address and hint registers are resolved by the executor.
+        pos.* += 1;
+        d.op = .monitorx;
+        d.len = @intCast(pos.*);
+        return d;
+    }
+
+    if (opcode2 == 0x01 and !has_66 and !has_f2 and !has_f3 and pos.* < bytes.len and bytes[pos.*] == 0xFB) {
+        // MWAITX is the fixed, no-ModR/M 0F 01 FB encoding. It has no
+        // architecturally visible register result.
+        pos.* += 1;
+        d.op = .mwaitx;
+        d.len = @intCast(pos.*);
+        return d;
+    }
+
     if (opcode2 == 0x18 or opcode2 == 0x0D) {
         if (pos.* >= bytes.len) return .{};
         const rm = readModRM(&d, bytes, pos, rex_r, rex_x, rex_b, .bits8);
