@@ -14,6 +14,10 @@ enum rosette_dxil_spirv_status {
     ROSETTE_DXIL_SPIRV_OUTPUT_TOO_LARGE = -102,
     ROSETTE_DXIL_SPIRV_OUT_OF_MEMORY = -103,
     ROSETTE_DXIL_SPIRV_ENTRY_BUFFER_TOO_SMALL = -104,
+    ROSETTE_DXIL_SPIRV_INVALID_SPIRV_OUTPUT = -105,
+    ROSETTE_DXIL_SPIRV_MULTIPLE_ENTRY_POINTS = -106,
+    ROSETTE_DXIL_SPIRV_STAGE_MISMATCH = -107,
+    ROSETTE_DXIL_SPIRV_UNSUPPORTED_STAGE = -108,
 };
 
 typedef struct rosette_dxil_semantic_location {
@@ -24,9 +28,11 @@ typedef struct rosette_dxil_semantic_location {
     unsigned flags;
 } rosette_dxil_semantic_location;
 
-/* Translate a DXBC container carrying DXIL to Vulkan 1.2-compatible SPIR-V.
+/* Translate a DXBC container carrying one DXIL shader to Vulkan 1.2-compatible SPIR-V.
  * The returned byte buffer belongs to this API and must be released with
  * rosette_dxil_spirv_free. The entry-point output is a NUL-terminated name.
+ * Shader libraries and modules with multiple entry points must be specialized
+ * before calling this single-stage interface.
  * The optional Vulkan memory model is disabled for the portable baseline;
  * callers must inspect the output's required capabilities before device use.
  * Translation errors from the upstream compiler are returned unchanged. */

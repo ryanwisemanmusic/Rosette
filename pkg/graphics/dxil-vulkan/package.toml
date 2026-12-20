@@ -1,7 +1,7 @@
 name = "graphics-dxil-vulkan"
 version = "0.1.0-local"
 kind = "d3d12-dxil-shader-translation"
-role = "runtime-backend"
+role = "hybrid"
 architectures = ["aarch64-macos", "x86_64-macos"]
 language = "cxx"
 verification = "verify.sh"

@@ -13,6 +13,37 @@ constexpr size_t max_semantic_locations = 256;
 constexpr uint32_t spirv_magic = 0x07230203u;
 constexpr uint16_t spirv_op_entry_point = 15;
 
+struct ExpectedExecutionModels {
+    uint32_t primary;
+    uint32_t alternate;
+};
+
+bool expectedExecutionModels(dxil_spv_shader_stage stage, ExpectedExecutionModels *models) {
+    if (!models)
+        return false;
+    switch (stage) {
+    case DXIL_SPV_STAGE_VERTEX: *models = {0, 0}; return true;
+    case DXIL_SPV_STAGE_HULL: *models = {1, 0}; return true;
+    case DXIL_SPV_STAGE_DOMAIN: *models = {2, 0}; return true;
+    case DXIL_SPV_STAGE_GEOMETRY: *models = {3, 0}; return true;
+    case DXIL_SPV_STAGE_PIXEL: *models = {4, 0}; return true;
+    case DXIL_SPV_STAGE_COMPUTE: *models = {5, 0}; return true;
+    case DXIL_SPV_STAGE_RAY_GENERATION: *models = {5313, 0}; return true;
+    case DXIL_SPV_STAGE_INTERSECTION: *models = {5314, 0}; return true;
+    case DXIL_SPV_STAGE_ANY_HIT: *models = {5315, 0}; return true;
+    case DXIL_SPV_STAGE_CLOSEST_HIT: *models = {5316, 0}; return true;
+    case DXIL_SPV_STAGE_MISS: *models = {5317, 0}; return true;
+    case DXIL_SPV_STAGE_CALLABLE: *models = {5318, 0}; return true;
+    case DXIL_SPV_STAGE_AMPLIFICATION: *models = {5364, 5267}; return true;
+    case DXIL_SPV_STAGE_MESH: *models = {5365, 5268}; return true;
+    default: return false;
+    }
+}
+
+bool executionModelMatches(uint32_t actual, ExpectedExecutionModels expected) {
+    return actual == expected.primary || (expected.alternate != 0 && actual == expected.alternate);
+}
+
 bool semanticEqual(const char *left, const char *right) {
     if (!left || !right)
         return false;
@@ -61,38 +92,54 @@ uint32_t readWordLe(const uint8_t *bytes) {
 }
 
 int copySpirvEntryPoint(const void *spirv_data, size_t spirv_size,
+                        ExpectedExecutionModels expected_stage,
                         char *entry_point_out, size_t entry_point_capacity) {
     const auto *bytes = static_cast<const uint8_t *>(spirv_data);
     if (!bytes || spirv_size < 5 * sizeof(uint32_t) || (spirv_size % sizeof(uint32_t)) != 0 ||
         readWordLe(bytes) != spirv_magic)
-        return DXIL_SPV_ERROR_FAILED_VALIDATION;
+        return ROSETTE_DXIL_SPIRV_INVALID_SPIRV_OUTPUT;
+
+    const uint32_t version = readWordLe(bytes + sizeof(uint32_t));
+    const uint32_t id_bound = readWordLe(bytes + 3 * sizeof(uint32_t));
+    const uint32_t schema = readWordLe(bytes + 4 * sizeof(uint32_t));
+    if ((version & 0xffff0000u) != 0x00010000u || ((version >> 8) & 0xffu) > 5 ||
+        id_bound == 0 || schema != 0)
+        return ROSETTE_DXIL_SPIRV_INVALID_SPIRV_OUTPUT;
 
     const size_t total_words = spirv_size / sizeof(uint32_t);
     size_t word_offset = 5;
+    bool found_entry_point = false;
     while (word_offset < total_words) {
         const uint32_t instruction = readWordLe(bytes + word_offset * sizeof(uint32_t));
         const uint16_t word_count = static_cast<uint16_t>(instruction >> 16);
         const uint16_t opcode = static_cast<uint16_t>(instruction & 0xffffu);
         if (word_count == 0 || word_count > total_words - word_offset)
-            return DXIL_SPV_ERROR_FAILED_VALIDATION;
+            return ROSETTE_DXIL_SPIRV_INVALID_SPIRV_OUTPUT;
         if (opcode == spirv_op_entry_point) {
+            if (found_entry_point)
+                return ROSETTE_DXIL_SPIRV_MULTIPLE_ENTRY_POINTS;
             if (word_count < 4)
-                return DXIL_SPV_ERROR_FAILED_VALIDATION;
+                return ROSETTE_DXIL_SPIRV_INVALID_SPIRV_OUTPUT;
+            const uint32_t execution_model = readWordLe(bytes + (word_offset + 1) * sizeof(uint32_t));
+            if (!executionModelMatches(execution_model, expected_stage))
+                return ROSETTE_DXIL_SPIRV_STAGE_MISMATCH;
             const char *name = reinterpret_cast<const char *>(
                 bytes + (word_offset + 3) * sizeof(uint32_t));
             const size_t available = static_cast<size_t>(word_count - 3) * sizeof(uint32_t);
             const void *terminator = std::memchr(name, 0, available);
             if (!terminator)
-                return DXIL_SPV_ERROR_FAILED_VALIDATION;
+                return ROSETTE_DXIL_SPIRV_INVALID_SPIRV_OUTPUT;
             const size_t name_bytes = static_cast<const char *>(terminator) - name + 1;
+            if (name_bytes <= 1)
+                return ROSETTE_DXIL_SPIRV_INVALID_SPIRV_OUTPUT;
             if (name_bytes > entry_point_capacity)
                 return ROSETTE_DXIL_SPIRV_ENTRY_BUFFER_TOO_SMALL;
             std::memcpy(entry_point_out, name, name_bytes);
-            return ROSETTE_DXIL_SPIRV_OK;
+            found_entry_point = true;
         }
         word_offset += word_count;
     }
-    return DXIL_SPV_ERROR_FAILED_VALIDATION;
+    return found_entry_point ? ROSETTE_DXIL_SPIRV_OK : ROSETTE_DXIL_SPIRV_INVALID_SPIRV_OUTPUT;
 }
 
 class ThreadAllocatorScope {
@@ -144,10 +191,16 @@ extern "C" int rosette_dxil_spirv_translate(
     dxil_spv_converter converter = nullptr;
     void *output_copy = nullptr;
     int result = DXIL_SPV_ERROR_GENERIC;
+    ExpectedExecutionModels expected_stage{};
     do {
         result = dxil_spv_parse_dxil_blob(dxbc_bytes, dxbc_size, &parsed);
         if (result != DXIL_SPV_SUCCESS)
             break;
+
+        if (!expectedExecutionModels(dxil_spv_parsed_blob_get_shader_stage(parsed), &expected_stage)) {
+            result = ROSETTE_DXIL_SPIRV_UNSUPPORTED_STAGE;
+            break;
+        }
 
         result = dxil_spv_create_converter(parsed, &converter);
         if (result != DXIL_SPV_SUCCESS)
@@ -190,7 +243,7 @@ extern "C" int rosette_dxil_spirv_translate(
         }
 
         result = copySpirvEntryPoint(
-            compiled.data, compiled.size, entry_point_out, entry_point_capacity);
+            compiled.data, compiled.size, expected_stage, entry_point_out, entry_point_capacity);
         if (result != ROSETTE_DXIL_SPIRV_OK)
             break;
 
