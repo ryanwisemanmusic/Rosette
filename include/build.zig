@@ -164,6 +164,7 @@ pub fn register15(b: *std.Build, ctx: anytype) void {
     const runtime_abi_module = ctx.runtime_abi_module;
     const cleo_rdna_executor_module = ctx.cleo_rdna_executor_module;
     const cleo_rdna_module = ctx.cleo_rdna_module;
+    const arm64_mapping_catalog_module = ctx.arm64_mapping_catalog_module;
     const target = ctx.target;
 
     const isa_math_test_mod = b.createModule(.{
@@ -174,6 +175,7 @@ pub fn register15(b: *std.Build, ctx: anytype) void {
     isa_math_test_mod.addImport("runtime_abi_handshake", runtime_abi_module);
     isa_math_test_mod.addImport("cleo_rdna_executor", cleo_rdna_executor_module);
     isa_math_test_mod.addImport("cleo_rdna_routing", cleo_rdna_module);
+    isa_math_test_mod.addImport("arm64_mapping_catalog", arm64_mapping_catalog_module);
     const isa_math_test = b.addTest(.{ .root_module = isa_math_test_mod });
     check_step.dependOn(&b.addRunArtifact(isa_math_test).step);
 }
