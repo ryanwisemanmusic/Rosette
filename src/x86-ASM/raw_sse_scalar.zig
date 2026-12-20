@@ -354,10 +354,63 @@ pub fn executeComparePacked(regs: *RegisterFile, memory: *Memory, decoded: Decod
     regs.fpu.xmm[destination] = result;
 }
 
+fn executePackedFloatConversion(regs: *RegisterFile, memory: *Memory, decoded: DecodedInstruction, kind: SseScalarKind) ExecuteError!void {
+    const destination = decoded.xmm_register orelse return error.InvalidInstruction;
+    const source_length: usize = if (kind == .convert_pd_to_ps) 16 else 8;
+    const source = try readPackedConversionSource(decoded, regs, memory, source_length);
+    var result = [_]u8{0} ** 16;
+    var exceptions: u32 = 0;
+    const daz = (regs.fpu.mxcsr & (1 << 6)) != 0;
+
+    if (kind == .convert_pd_to_ps) {
+        for (0..2) |lane| {
+            const source_bits = std.mem.readInt(u64, source[lane * 8 ..][0..8], .little);
+            const subnormal = isSubnormal64(source_bits);
+            if (subnormal and !daz) exceptions |= mxcsr_denormal;
+            const input: f64 = if (subnormal and daz)
+                (if (source_bits >> 63 == 0) 0.0 else -0.0)
+            else
+                @bitCast(source_bits);
+            if (isSignalingNan64(source_bits)) exceptions |= mxcsr_invalid;
+            const exact: f128 = @floatCast(input);
+            const converted = roundF32(exact, mxcsrRoundingMode(regs));
+            if (std.math.isFinite(input) and !std.math.isFinite(converted)) exceptions |= mxcsr_overflow | mxcsr_precision;
+            if (std.math.isFinite(input) and @as(f64, converted) != input) exceptions |= mxcsr_precision;
+            if (input != 0 and std.math.isFinite(input) and
+                (@abs(converted) < std.math.floatMin(f32) or converted == 0) and @as(f64, converted) != input)
+            {
+                exceptions |= mxcsr_underflow;
+            }
+            std.mem.writeInt(u32, result[lane * 4 ..][0..4], @bitCast(converted), .little);
+        }
+    } else if (kind == .convert_ps_to_pd) {
+        for (0..2) |lane| {
+            const source_bits = std.mem.readInt(u32, source[lane * 4 ..][0..4], .little);
+            const subnormal = isSubnormal32(source_bits);
+            if (subnormal and !daz) exceptions |= mxcsr_denormal;
+            const input: f32 = if (subnormal and daz)
+                (if (source_bits >> 31 == 0) 0.0 else -0.0)
+            else
+                @bitCast(source_bits);
+            if (isSignalingNan32(source_bits)) exceptions |= mxcsr_invalid;
+            const converted: f64 = input;
+            std.mem.writeInt(u64, result[lane * 8 ..][0..8], @bitCast(converted), .little);
+        }
+    } else {
+        return error.InvalidInstruction;
+    }
+
+    try raiseMxcsr(regs, exceptions);
+    regs.fpu.xmm[destination] = result;
+}
+
 pub fn execute(regs: *RegisterFile, memory: *Memory, decoded: DecodedInstruction) ExecuteError!void {
     if (decoded.op != .sse_scalar) return error.InvalidInstruction;
     const kind = decoded.sse_scalar_kind orelse return error.InvalidInstruction;
     const modrm = decoded.modrm orelse return error.InvalidInstruction;
+
+    if (kind == .convert_pd_to_ps or kind == .convert_ps_to_pd)
+        return executePackedFloatConversion(regs, memory, decoded, kind);
 
     if (!decoded.repeated and (kind == .convert_i32_to_float or kind == .convert_float_to_i32 or kind == .truncate_float_to_i32))
         return executePackedMmxConversion(regs, memory, decoded, kind, modrm);
