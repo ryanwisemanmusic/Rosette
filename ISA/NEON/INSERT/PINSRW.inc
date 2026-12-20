@@ -13,7 +13,7 @@ source_isa = "x86"
 target_isa = "arm64_neon"
 x86_table = "INSERT/PINSRW.inc"
 x86_handler = "x86_pinsrw"
-neon_lowering = "arm64_insert_element"
+neon_lowering = "arm64_insert_u16_element"
 lowering_kind = "arm64_documented_contract"
 
 // INSERT/PINSRW.inc
