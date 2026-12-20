@@ -1,0 +1,10 @@
+name = "dll-win32-amdhip64"
+version = "0.1.0-local"
+kind = "windows-dll-surface"
+role = "build-time"
+architectures = ["any"]
+language = "zig"
+
+# HIP runtime boundary facts only: the export names, the ABI convention of each
+# return value, and the hipError_t codes. Guest memory writes and the answers
+# themselves live in src/x64-ASM/windows_runtime/amdhip64_imports.zig.
