@@ -1,0 +1,9 @@
+name = "dll-win32-combase"
+version = "0.1.0-local"
+kind = "windows-dll-surface"
+role = "build-time"
+architectures = ["any"]
+language = "zig"
+
+# Export facts and apartment semantics are owned here; PE32 ABI stack
+# adaptation and synthetic system-module loading stay in their shared layers.
