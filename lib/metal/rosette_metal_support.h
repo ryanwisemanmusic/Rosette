@@ -13,6 +13,12 @@ RosetteMetalContext rosette_metal_open(const char* metallib_path, char* error, s
 void rosette_metal_close(RosetteMetalContext context);
 const char* rosette_metal_device_name(RosetteMetalContext context);
 const char* rosette_metal_error(RosetteMetalContext context);
+// GPU execution timestamps from completed command buffers owned by this API.
+// These do not include queue wait and do not measure MoltenVK submissions.
+typedef struct {
+    uint64_t valid, unavailable, total_ns, maximum_ns;
+} RosetteMetalTiming;
+RosetteMetalTiming rosette_metal_timing(RosetteMetalContext context);
 int rosette_metal_color7e3(RosetteMetalContext context, uint32_t count, uint32_t* output_words);
 int rosette_metal_uniform4(RosetteMetalContext context, const float* values, uint32_t rows,
                           const int32_t* indices, uint32_t requests, float* output);

@@ -19,6 +19,7 @@ struct Context {
     std::mutex mutex;
     std::string name, error;
     bool terminal = false;
+    RosetteMetalTiming timing = {};
 };
 int invalid(Context* c, const char* reason) { if (c) c->error = reason; return -1; }
 id<MTLBuffer> buffer(Context* c, size_t bytes, const void* source = nullptr) {
@@ -38,7 +39,12 @@ bool guarded(id<MTLBuffer> b, size_t bytes) {
 int finish(Context* c, id<MTLCommandBuffer> command) {
     if (!command) return invalid(c, "Command buffer allocation failed");
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [command addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(done); }];
+    __block double gpu_start = 0, gpu_end = 0;
+    [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        gpu_start = completed.GPUStartTime;
+        gpu_end = completed.GPUEndTime;
+        dispatch_semaphore_signal(done);
+    }];
     [command commit];
     // A timeout is terminal. It does not imply that pending GPU work was cancelled.
     if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC))) {
@@ -48,6 +54,17 @@ int finish(Context* c, id<MTLCommandBuffer> command) {
         c->terminal = true;
         c->error = command.error.localizedDescription.UTF8String ?: "Native Metal command failed";
         return -2;
+    }
+    // Completion has published the timestamps. Invalid values are counted
+    // separately, including drivers that do not expose GPU timestamps.
+    const double ns = (gpu_end - gpu_start) * 1e9;
+    if (gpu_start > 0 && gpu_end >= gpu_start && ns < 18446744073709551616.0) {
+        const auto elapsed = static_cast<uint64_t>(ns);
+        ++c->timing.valid;
+        c->timing.total_ns += elapsed;
+        c->timing.maximum_ns = std::max(c->timing.maximum_ns, elapsed);
+    } else {
+        ++c->timing.unavailable;
     }
     return 0;
 }
@@ -92,6 +109,12 @@ RosetteMetalContext rosette_metal_open(const char* path, char* message, size_t c
 }
 void rosette_metal_close(RosetteMetalContext value) { delete static_cast<Context*>(value); }
 const char* rosette_metal_device_name(RosetteMetalContext value) { return value ? static_cast<Context*>(value)->name.c_str() : ""; }
+RosetteMetalTiming rosette_metal_timing(RosetteMetalContext value) {
+    if (!value) return {};
+    auto c = static_cast<Context*>(value);
+    std::lock_guard lock(c->mutex);
+    return c->timing;
+}
 const char* rosette_metal_error(RosetteMetalContext value) { return value ? static_cast<Context*>(value)->error.c_str() : "Missing Metal context"; }
 
 int rosette_metal_color7e3(RosetteMetalContext value, uint32_t count, uint32_t* output) {
