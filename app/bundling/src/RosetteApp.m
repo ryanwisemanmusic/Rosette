@@ -1,10 +1,12 @@
 #import <Cocoa/Cocoa.h>
+#import "RosetteLibraryController.h"
 
 @interface RosetteAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextViewDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSTextView *logView;
 @property(nonatomic, strong) NSMutableArray<NSWindow *> *traceWindows;
 @property(nonatomic, strong) NSURL *lastTraceURL;
+@property(nonatomic, strong) RosetteLibraryController *libraryController;
 @end
 
 @implementation RosetteAppDelegate
@@ -13,8 +15,31 @@
     (void)notification;
     [self buildMenuBar];
     [self buildWindow];
+    [self.window orderOut:nil];
     self.traceWindows = [NSMutableArray array];
     [self appendLine:@"Rosette is ready."];
+    [self showLibrary:nil];
+}
+
+- (RosetteLibraryController *)ensureLibrary {
+    if (!self.libraryController) {
+        self.libraryController = [[RosetteLibraryController alloc] init];
+        __weak typeof(self) weakSelf = self;
+        self.libraryController.outputHandler = ^(NSString *line) { [weakSelf appendLine:line]; };
+    }
+    return self.libraryController;
+}
+
+- (void)showLibrary:(id)sender {
+    (void)sender;
+    [[self ensureLibrary] showWindow:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)showRunLog:(id)sender {
+    (void)sender;
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
@@ -116,6 +141,9 @@
     [menubar addItem:viewItem];
     NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
     [viewItem setSubmenu:viewMenu];
+    [viewMenu addItemWithTitle:@"Game Library" action:@selector(showLibrary:) keyEquivalent:@"1"].target = self;
+    [viewMenu addItemWithTitle:@"Run Log" action:@selector(showRunLog:) keyEquivalent:@"2"].target = self;
+    [viewMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *clearItem = [viewMenu addItemWithTitle:@"Clear Log" action:@selector(clearLog:) keyEquivalent:@"k"];
     [clearItem setTarget:self];
 
@@ -167,6 +195,11 @@
 
 - (void)openProgramAtPath:(NSString *)path {
     if (path.length == 0) {
+        return;
+    }
+    if ([path.pathExtension.lowercaseString isEqual:@"iso"]) {
+        [self showLibrary:nil];
+        [[self ensureLibrary] addISOAtPath:path];
         return;
     }
     if ([[[path pathExtension] lowercaseString] isEqualToString:@"app"]) {
