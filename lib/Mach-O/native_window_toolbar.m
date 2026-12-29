@@ -13,13 +13,49 @@
 #include <strings.h>
 #include <string.h>
 #include <math.h>
+#include <stdatomic.h>
 #import <unistd.h>
 
-static NSToolbarItemIdentifier const kScreenshotItem = @"rosette.screenshot";
-static NSToolbarItemIdentifier const kVideoItem = @"rosette.video";
-static NSToolbarItemIdentifier const kGfxrItem = @"rosette.gfxr";
-static NSToolbarItemIdentifier const kFPSItem = @"rosette.fps";
-static NSToolbarItemIdentifier const kBrightnessItem = @"rosette.brightness";
+// The guest owns the main thread and services a custom run loop. Capture
+// callbacks need a queue that its park service can drain directly.
+static NSMutableArray *RosetteCaptureMainPending(void) {
+  static NSMutableArray *pending;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ pending = [NSMutableArray array]; });
+  return pending;
+}
+
+static void RosetteCaptureOnMain(dispatch_block_t block) {
+  NSMutableArray *pending = RosetteCaptureMainPending();
+  @synchronized (pending) { [pending addObject:[block copy]]; }
+  // Wake the guest owner's park so callbacks and timeouts can be serviced
+  // even when the title is waiting for an input message.
+  rosette_macho_native_request_toolbar_service();
+}
+
+uint32_t rosette_macho_native_toolbar_service(void) {
+  if (![NSThread isMainThread]) return 0;
+  NSMutableArray *pending = RosetteCaptureMainPending();
+  NSArray *ready;
+  @synchronized (pending) {
+    if (!pending.count) return 0;
+    ready = [pending copy];
+    [pending removeAllObjects];
+  }
+  for (dispatch_block_t block in ready) block();
+  return (uint32_t)ready.count;
+}
+
+static void RosetteCaptureAfterMain(dispatch_time_t when, dispatch_block_t block) {
+  dispatch_after(when, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    RosetteCaptureOnMain(block);
+  });
+}
+
+// Brightness moves in whole steps from the picture as it is (0) to the largest
+// lift the window accepts. At either end another step changes nothing.
+static const NSInteger kRosetteBrightnessSteps = 7;
+static const double kRosetteBrightnessLift = 0.35;
 
 static void RosetteToolbarShowAlert(NSWindow *window, NSString *title,
                                     NSString *message) {
@@ -32,6 +68,29 @@ static void RosetteToolbarShowAlert(NSWindow *window, NSString *title,
   } else {
     [alert runModal];
   }
+}
+
+// Screen Recording consent belongs to macOS. Request it only after the user
+// chooses Record Video, and offer a direct route to the privacy settings.
+static BOOL RosetteScreenRecordingAllowed(NSWindow *window) {
+  if (CGPreflightScreenCaptureAccess()) return YES;
+  if (CGRequestScreenCaptureAccess() && CGPreflightScreenCaptureAccess()) return YES;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Allow screen recording";
+  alert.informativeText = @"Enable Rosette or the terminal app that launched it in "
+      @"System Settings → Privacy & Security → Screen & System Audio Recording. "
+      @"Quit and relaunch after granting access, then record again.";
+  [alert addButtonWithTitle:@"Open Settings"];
+  [alert addButtonWithTitle:@"Cancel"];
+  void (^handle)(NSModalResponse) = ^(NSModalResponse response) {
+    if (response == NSAlertFirstButtonReturn) {
+      NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
+      [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+  };
+  if (window) [alert beginSheetModalForWindow:window completionHandler:handle];
+  else handle([alert runModal]);
+  return NO;
 }
 
 static const char *RosetteUTF8OrEmpty(NSString *value) {
@@ -124,8 +183,12 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
 @interface RosetteWindowVideoCapture : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, strong) NSTask *captureTask;
+@property(nonatomic, strong) NSString *captureControlPath;
 @property(nonatomic, strong) AVAssetWriter *writer;
 @property(nonatomic, strong) AVAssetWriterInput *writerInput;
+@property(nonatomic, strong) AVAssetWriterInputPixelBufferAdaptor *videoAdaptor;
+@property(nonatomic, assign) CGRect contentFraction;
 @property(nonatomic, strong) AVAssetWriterInput *audioWriterInput;
 @property(nonatomic, strong) NSURL *temporaryURL;
 @property(nonatomic, strong) dispatch_queue_t sampleQueue;
@@ -133,15 +196,63 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
 @property(atomic, assign) BOOL stopping;
 @property(atomic, assign) BOOL started;
 @property(atomic, assign) BOOL finishedSuccessfully;
+@property(atomic, assign) BOOL finished;
+@property(atomic, assign) BOOL stopCompletionClaimed;
+@property(atomic, assign) BOOL receivedScreenSample;
 @property(nonatomic, assign) uint64_t appendedVideoFrames;
 @property(nonatomic, assign) uint64_t appendedAudioSamples;
 @property(nonatomic, assign) uint64_t skippedNonCompleteFrames;
 @property(nonatomic, assign) uint64_t framesMissingStatus;
+@property(nonatomic, assign) BOOL presentRecording;
+@property(nonatomic, assign) double recordingStart;
+@property(nonatomic, assign) uint32_t pendingRecordingFrames;
 @property(nonatomic, copy) void (^didFinish)(void);
 - (void)startForWindow:(NSWindow *)window;
+- (void)pollCaptureHelper;
+- (void)startPresentForWindow:(NSWindow *)window;
+- (void)appendPresentedFrame:(NSData *)bytes width:(uint32_t)width
+                      height:(uint32_t)height format:(uint32_t)format time:(double)time;
 - (void)stop;
 - (void)finishWithTitle:(nullable NSString *)title message:(nullable NSString *)message;
 @end
+
+// Protected by the class monitor. The producer may be a Vulkan worker.
+static RosetteWindowVideoCapture *g_present_recording;
+static atomic_bool g_present_recording_active;
+
+int rosette_macho_native_present_recording_active(void) {
+  return atomic_load_explicit(&g_present_recording_active, memory_order_acquire);
+}
+
+uint32_t rosette_macho_native_present_record_frame(const RosetteMachOReadbackFrame *frame) {
+  if (!frame || !frame->pixels || !frame->width || !frame->height ||
+      frame->width > (64ull * 1024 * 1024) / 4 / frame->height ||
+      frame->length != (uint64_t)frame->width * frame->height * 4 ||
+      !(frame->format == 37 || frame->format == 43 || frame->format == 44 ||
+        frame->format == 50 || frame->format == 51 || frame->format == 64)) return 4;
+  RosetteWindowVideoCapture *capture;
+  @synchronized ([RosetteWindowVideoCapture class]) {
+    capture = g_present_recording;
+    if (!capture || capture.stopping || capture.finished || capture.pendingRecordingFrames >= 2) return 0;
+    capture.pendingRecordingFrames++;
+  }
+  // The Vulkan staging pointer expires when this call returns.
+  NSData *bytes = [NSData dataWithBytes:frame->pixels length:(NSUInteger)frame->length];
+  uint32_t width = frame->width, height = frame->height, format = frame->format;
+  double time = NSProcessInfo.processInfo.systemUptime;
+  dispatch_async(capture.sampleQueue, ^{
+    if (!capture.stopping && !capture.finished)
+      [capture appendPresentedFrame:bytes width:width height:height format:format time:time];
+    @synchronized ([RosetteWindowVideoCapture class]) { capture.pendingRecordingFrames--; }
+  });
+  return 1;
+}
+
+// The forwarder resolves these optional callbacks by name.
+__attribute__((used, retain)) static int (*const present_recording_active_anchor)(void) =
+    rosette_macho_native_present_recording_active;
+__attribute__((used, retain)) static uint32_t (*const present_record_frame_anchor)(
+    const RosetteMachOReadbackFrame *) = rosette_macho_native_present_record_frame;
 
 @implementation RosetteWindowVideoCapture
 
@@ -154,136 +265,217 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
   return self;
 }
 
+- (void)startPresentForWindow:(NSWindow *)window {
+  self.window = window;
+  self.presentRecording = YES;
+  self.recordingStart = NSProcessInfo.processInfo.systemUptime;
+  self.temporaryURL = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+      URLByAppendingPathComponent:[NSString stringWithFormat:@"rosette-capture-%@.mov",
+                                    NSUUID.UUID.UUIDString]];
+  @synchronized ([RosetteWindowVideoCapture class]) {
+    g_present_recording = self;
+    atomic_store_explicit(&g_present_recording_active, true, memory_order_release);
+  }
+  fprintf(stderr, "macho-processor: video recording armed source=completed-vulkan-readback audio=none\n");
+  __weak RosetteWindowVideoCapture *weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    RosetteWindowVideoCapture *capture = weakSelf;
+    if (capture && !capture.started && !capture.stopping && !capture.finished)
+      [capture finishWithTitle:@"Video capture unavailable"
+                       message:@"No supported Vulkan frames arrived. Keep the game running and retry."];
+  });
+}
+
+- (void)appendPresentedFrame:(NSData *)bytes width:(uint32_t)width
+                      height:(uint32_t)height format:(uint32_t)format time:(double)time {
+  if (!self.writer) {
+    NSError *error = nil;
+    self.writer = [[AVAssetWriter alloc] initWithURL:self.temporaryURL
+        fileType:AVFileTypeQuickTimeMovie error:&error];
+    // H.264 needs even dimensions.
+    uint32_t encodedWidth = width & ~1u, encodedHeight = height & ~1u;
+    if (!self.writer || encodedWidth < 2 || encodedHeight < 2) {
+      [self finishWithTitle:@"Video capture failed" message:error.localizedDescription ?: @"Invalid video dimensions."];
+      return;
+    }
+    self.writerInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+        outputSettings:@{AVVideoCodecKey: AVVideoCodecTypeH264,
+                         AVVideoWidthKey: @(encodedWidth), AVVideoHeightKey: @(encodedHeight)}];
+    self.writerInput.expectsMediaDataInRealTime = YES;
+    if (![self.writer canAddInput:self.writerInput]) {
+      [self finishWithTitle:@"Video capture failed" message:@"The system rejected the video format."];
+      return;
+    }
+    [self.writer addInput:self.writerInput];
+    self.videoAdaptor = [[AVAssetWriterInputPixelBufferAdaptor alloc]
+        initWithAssetWriterInput:self.writerInput sourcePixelBufferAttributes:@{
+          (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+          (id)kCVPixelBufferWidthKey: @(encodedWidth), (id)kCVPixelBufferHeightKey: @(encodedHeight)}];
+    if (![self.writer startWriting]) {
+      [self finishWithTitle:@"Video capture failed" message:self.writer.error.localizedDescription];
+      return;
+    }
+    self.sessionStartTime = CMTimeMakeWithSeconds(time - self.recordingStart, 1000000);
+    [self.writer startSessionAtSourceTime:self.sessionStartTime];
+    self.started = YES;
+    fprintf(stderr, "macho-processor: video recording received first Vulkan frame\n");
+  }
+  if (!self.writerInput.readyForMoreMediaData) return;
+  NSDictionary *settings = self.writerInput.outputSettings;
+  size_t w = [settings[AVVideoWidthKey] unsignedLongValue], h = [settings[AVVideoHeightKey] unsignedLongValue];
+  // The source may have odd dimensions. Its row stride remains the original width.
+  size_t sourceWidth = width;
+  if (sourceWidth < w || height < h || bytes.length != sourceWidth * (size_t)height * 4) {
+    [self finishWithTitle:@"Video capture stopped" message:@"The game resolution changed during recording."];
+    return;
+  }
+  CVPixelBufferRef pixel = NULL;
+  if (CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, NULL, &pixel) != kCVReturnSuccess) return;
+  if (CVPixelBufferLockBaseAddress(pixel, 0) != kCVReturnSuccess) { CVPixelBufferRelease(pixel); return; }
+  uint8_t *dst = CVPixelBufferGetBaseAddress(pixel);
+  size_t stride = CVPixelBufferGetBytesPerRow(pixel);
+  const uint8_t *src = bytes.bytes;
+  if (dst && src && (format == 44 || format == 50)) {
+    // H.264 ignores alpha. Copy native BGRA rows without per-pixel conversion.
+    for (size_t y = 0; y < h; ++y)
+      memcpy(dst + y * stride, src + y * sourceWidth * 4, w * 4);
+  } else if (dst && src) for (size_t y = 0; y < h; ++y) for (size_t x = 0; x < w; ++x) {
+    const uint8_t *p = src + (y * sourceWidth + x) * 4;
+    uint8_t *q = dst + y * stride + x * 4;
+    if (format == 64) {
+      uint32_t packed; memcpy(&packed, p, 4);
+      q[2] = (packed & 1023) >> 2; q[1] = ((packed >> 10) & 1023) >> 2;
+      q[0] = ((packed >> 20) & 1023) >> 2;
+    } else if (format == 44 || format == 50) {
+      q[0] = p[0]; q[1] = p[1]; q[2] = p[2];
+    } else { q[0] = p[2]; q[1] = p[1]; q[2] = p[0]; }
+    q[3] = 255;
+  }
+  CVPixelBufferUnlockBaseAddress(pixel, 0);
+  BOOL ok = dst && src && [self.videoAdaptor appendPixelBuffer:pixel
+      withPresentationTime:CMTimeMakeWithSeconds(time - self.recordingStart, 1000000)];
+  CVPixelBufferRelease(pixel);
+  if (ok) self.appendedVideoFrames++;
+  else [self finishWithTitle:@"Video capture stopped"
+                     message:self.writer.error.localizedDescription ?: @"The video encoder rejected a frame."];
+}
+
 - (void)startForWindow:(NSWindow *)window {
   self.window = window;
-  NSString *temporaryName = [NSString stringWithFormat:@"rosette-capture-%@.mov",
-                             [NSUUID UUID].UUIDString];
   self.temporaryURL = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
-      URLByAppendingPathComponent:temporaryName];
-  self.finishedSuccessfully = NO;
-  const CGWindowID wantedWindow = (CGWindowID)window.windowNumber;
+      URLByAppendingPathComponent:[NSString stringWithFormat:@"rosette-capture-%@.mov",
+                                    NSUUID.UUID.UUIDString]];
+  self.captureControlPath = [self.temporaryURL.path stringByAppendingString:@".stop"];
+  NSTask *task = [[NSTask alloc] init];
+  task.executableURL = [[[NSBundle mainBundle] bundleURL]
+      URLByAppendingPathComponent:@"Contents/MacOS/rosette_capture_helper"];
+  NSString *logPath = [self.temporaryURL.path stringByAppendingString:@".log"];
+  [[NSFileManager defaultManager] createFileAtPath:logPath contents:nil attributes:nil];
+  NSFileHandle *log = [NSFileHandle fileHandleForWritingAtPath:logPath];
+  task.standardError = log;
+  NSRect frame = window.frame;
+  NSRect content = RosetteWindowContentRectRelativeToFrame(window);
+  CGFloat fw = MAX(frame.size.width, 1), fh = MAX(frame.size.height, 1);
+  task.arguments = @[[NSString stringWithFormat:@"%u", (unsigned)window.windowNumber],
+      self.temporaryURL.path, self.captureControlPath,
+      [NSString stringWithFormat:@"%.8f", content.origin.x / fw],
+      [NSString stringWithFormat:@"%.8f", (fh - content.origin.y - content.size.height) / fh],
+      [NSString stringWithFormat:@"%.8f", content.size.width / fw],
+      [NSString stringWithFormat:@"%.8f", content.size.height / fh]];
+  self.captureTask = task;
+  NSError *error = nil;
+  if (![task launchAndReturnError:&error]) {
+    self.captureTask = nil;
+    [self finishWithTitle:@"Video capture failed" message:error.localizedDescription];
+    return;
+  }
+  [self pollCaptureHelper];
+  self.started = YES;
+  fprintf(stderr, "macho-processor: capture helper requested window=%u log=%s\n",
+          (unsigned)window.windowNumber, logPath.UTF8String);
+}
+
+- (void)pollCaptureHelper {
   __weak RosetteWindowVideoCapture *weakSelf = self;
-  [SCShareableContent getShareableContentExcludingDesktopWindows:YES
-                                            onScreenWindowsOnly:YES
-                                              completionHandler:^(SCShareableContent *content, NSError *error) {
-    RosetteWindowVideoCapture *strongSelf = weakSelf;
-    if (!strongSelf) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-      if (error || !content) {
-        [strongSelf finishWithTitle:@"Video capture unavailable"
-                            message:error.localizedDescription ?: @"macOS did not provide shareable windows."];
-        return;
+  RosetteCaptureAfterMain(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), ^{
+    RosetteWindowVideoCapture *capture = weakSelf;
+    if (!capture || capture.finished) return;
+    NSString *done = [capture.captureControlPath stringByAppendingString:@".done"];
+    NSString *result = [NSString stringWithContentsOfFile:done encoding:NSUTF8StringEncoding error:nil];
+    // A helper killed by the system cannot write its completion marker.
+    // Recover the menu state if the process exited before writing it.
+    if (!result && capture.captureTask.isRunning) { [capture pollCaptureHelper]; return; }
+    if (!result) {
+      fprintf(stderr, "macho-processor: capture helper exited without completion status\n");
+      result = @"1";
+    }
+    capture.finished = YES;
+    capture.stopping = NO;
+    capture.started = NO;
+    capture.finishedSuccessfully = [result isEqualToString:@"0"] &&
+        [[NSFileManager defaultManager] fileExistsAtPath:capture.temporaryURL.path];
+    capture.captureTask = nil;
+    if (!capture.finishedSuccessfully) {
+      NSString *logPath = [capture.temporaryURL.path stringByAppendingString:@".log"];
+      NSString *log = [NSString stringWithContentsOfFile:logPath encoding:NSUTF8StringEncoding error:nil];
+      NSString *reason = nil;
+      for (NSString *line in [log componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if ([line hasPrefix:@"capture helper failed: "])
+          reason = [line substringFromIndex:[@"capture helper failed: " length]];
       }
-      SCWindow *target = nil;
-      for (SCWindow *candidate in content.windows) {
-        if (candidate.windowID == wantedWindow) {
-          target = candidate;
-          break;
-        }
-      }
-      if (!target) {
-        [strongSelf finishWithTitle:@"Window not available"
-                            message:@"Keep the Rosette game window visible, then start video capture again."];
-        return;
-      }
+      RosetteToolbarShowAlert(capture.window, @"Video capture failed",
+          [NSString stringWithFormat:@"%@\nCapture log: %@", reason ?: @"The capture helper exited before finishing.",
+           [logPath stringByAbbreviatingWithTildeInPath]]);
+    }
+    if (capture.didFinish) capture.didFinish();
+  });
+}
 
-      SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
-      NSRect contentRect = RosetteWindowContentRectRelativeToFrame(window);
-      if (NSIsEmptyRect(contentRect)) {
-        [strongSelf finishWithTitle:@"Video capture unavailable"
-                            message:@"Rosette could not determine the game-content rectangle."];
-        return;
-      }
-
-      // A desktop-independent single-window filter always captures the
-      // window's full bounds; ScreenCaptureKit ignores sourceRect for that
-      // filter style. Use a display filter constrained to this one window so
-      // sourceRect can crop out the Rosette titlebar and toolbar controls.
-      SCDisplay *targetDisplay = nil;
-      CGFloat largestVisibleArea = 0.0;
-      for (SCDisplay *display in content.displays) {
-        CGRect visible = CGRectIntersection(display.frame, target.frame);
-        if (CGRectIsNull(visible) || CGRectIsEmpty(visible)) continue;
-        CGFloat visibleArea = CGRectGetWidth(visible) * CGRectGetHeight(visible);
-        if (visibleArea > largestVisibleArea) {
-          largestVisibleArea = visibleArea;
-          targetDisplay = display;
-        }
-      }
-      if (!targetDisplay) {
-        [strongSelf finishWithTitle:@"Video capture unavailable"
-                            message:@"Rosette could not find the display containing its game window."];
-        return;
-      }
-      SCContentFilter *filter = [[SCContentFilter alloc]
-          initWithDisplay:targetDisplay includingWindows:@[target]];
-      // SCContentFilter.pointPixelScale is not implemented by every macOS
-      // version we support. AppKit's window scale supplies the same points to
-      // pixels conversion without sending that optional ScreenCaptureKit selector.
-      CGFloat pointPixelScale = window.backingScaleFactor;
-      if (!isfinite(pointPixelScale) || pointPixelScale <= 0.0) {
-        pointPixelScale = 1.0;
-      }
-      CGRect sourceRect = target.frame;
-      sourceRect.origin.x += contentRect.origin.x;
-      sourceRect.origin.y += window.frame.size.height - contentRect.origin.y - contentRect.size.height;
-      sourceRect.size = contentRect.size;
-      configuration.sourceRect = sourceRect;
-      configuration.width = (size_t)MAX((NSInteger)llround(contentRect.size.width * pointPixelScale), 1);
-      configuration.height = (size_t)MAX((NSInteger)llround(contentRect.size.height * pointPixelScale), 1);
-      configuration.pixelFormat = kCVPixelFormatType_32BGRA;
-      configuration.minimumFrameInterval = CMTimeMake(1, 30);
-      configuration.queueDepth = 5;
-      configuration.showsCursor = NO;
-      configuration.capturesAudio = YES;
-      configuration.sampleRate = 48000;
-      configuration.channelCount = 2;
-      configuration.excludesCurrentProcessAudio = NO;
-      strongSelf.stream = [[SCStream alloc] initWithFilter:filter
-                                             configuration:configuration
-                                                  delegate:strongSelf];
-      NSError *addError = nil;
-      if (![strongSelf.stream addStreamOutput:strongSelf
-                                          type:SCStreamOutputTypeScreen
-                            sampleHandlerQueue:strongSelf.sampleQueue
-                                         error:&addError]) {
-        RosetteLogVideoCaptureError(@"add-screen-output", addError);
-        [strongSelf finishWithTitle:@"Video capture unavailable"
-                            message:addError.localizedDescription ?: @"Could not attach the screen-capture output."];
-        return;
-      }
-      if (![strongSelf.stream addStreamOutput:strongSelf
-                                          type:SCStreamOutputTypeAudio
-                            sampleHandlerQueue:strongSelf.sampleQueue
-                                         error:&addError]) {
-        RosetteLogVideoCaptureError(@"add-audio-output", addError);
-        [strongSelf finishWithTitle:@"Video capture unavailable"
-                            message:addError.localizedDescription ?: @"Could not attach the audio-capture output."];
-        return;
-      }
-      [strongSelf.stream startCaptureWithCompletionHandler:^(NSError *startError) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-          if (startError) {
-            RosetteLogVideoCaptureError(@"stream-start", startError);
-            [strongSelf finishWithTitle:@"Video capture failed"
-                                message:startError.localizedDescription ?: @"ScreenCaptureKit could not start."];
-            return;
-          }
-          strongSelf.started = YES;
-          fprintf(stderr, "macho-processor: window video capture started\n");
-        });
-      }];
-    });
-  }];
+// Copy only the game content from ScreenCaptureKit's window-sized BGRA
+// surface. The writer owns the resulting buffer until it has encoded it.
+static CVPixelBufferRef RosetteCaptureContentBuffer(CVPixelBufferRef source, CGRect fraction,
+                                                   size_t width, size_t height) {
+  if (!source || CVPixelBufferGetPixelFormatType(source) != kCVPixelFormatType_32BGRA) return NULL;
+  size_t sw = CVPixelBufferGetWidth(source), sh = CVPixelBufferGetHeight(source);
+  size_t x = (size_t)MAX(0, llround(fraction.origin.x * sw));
+  size_t y = (size_t)MAX(0, llround(fraction.origin.y * sh));
+  if (x > sw || y > sh || width > sw - x || height > sh - y) return NULL;
+  CVPixelBufferRef output = NULL;
+  if (CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                          NULL, &output) != kCVReturnSuccess) return NULL;
+  if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+    CVPixelBufferRelease(output);
+    return NULL;
+  }
+  if (CVPixelBufferLockBaseAddress(output, 0) != kCVReturnSuccess) {
+    CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(output);
+    return NULL;
+  }
+  const unsigned char *src = CVPixelBufferGetBaseAddress(source);
+  unsigned char *dst = CVPixelBufferGetBaseAddress(output);
+  size_t srcStride = CVPixelBufferGetBytesPerRow(source), dstStride = CVPixelBufferGetBytesPerRow(output);
+  if (src && dst) {
+    for (size_t row = 0; row < height; ++row)
+      memcpy(dst + row * dstStride, src + (y + row) * srcStride + x * 4, width * 4);
+  }
+  CVPixelBufferUnlockBaseAddress(output, 0);
+  CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+  if (!src || !dst) { CVPixelBufferRelease(output); return NULL; }
+  return output;
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
           ofType:(SCStreamOutputType)type {
   (void)stream;
-  if (self.stopping || !CMSampleBufferDataIsReady(sampleBuffer)) {
+  if (self.stopping || self.finished || !CMSampleBufferDataIsReady(sampleBuffer)) {
     return;
   }
   if (type == SCStreamOutputTypeScreen) {
+    if (!self.receivedScreenSample) {
+      self.receivedScreenSample = YES;
+      fprintf(stderr, "macho-processor: screen capture stage=first-screen-sample\n");
+    }
     NSInteger frameStatus = -1;
     if (!RosetteScreenFrameIsComplete(sampleBuffer, &frameStatus)) {
       if (frameStatus < 0) {
@@ -336,10 +528,14 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
                     message:writerError.localizedDescription ?: @"The captured frame had no usable video format."];
       return;
     }
+    // H.264 requires even dimensions. Derive them from the actual captured
+    // surface because the backing scale may differ from the requested scale.
+    size_t width = ((size_t)MAX(2, llround(dimensions.width * self.contentFraction.size.width))) & ~(size_t)1;
+    size_t height = ((size_t)MAX(2, llround(dimensions.height * self.contentFraction.size.height))) & ~(size_t)1;
     NSDictionary *settings = @{
       AVVideoCodecKey : AVVideoCodecTypeH264,
-      AVVideoWidthKey : @(dimensions.width),
-      AVVideoHeightKey : @(dimensions.height),
+      AVVideoWidthKey : @(width),
+      AVVideoHeightKey : @(height),
     };
     self.writerInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
                                                            outputSettings:settings
@@ -351,6 +547,11 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
       return;
     }
     [self.writer addInput:self.writerInput];
+    self.videoAdaptor = [[AVAssetWriterInputPixelBufferAdaptor alloc]
+        initWithAssetWriterInput:self.writerInput sourcePixelBufferAttributes:@{
+          (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+          (id)kCVPixelBufferWidthKey: @(width), (id)kCVPixelBufferHeightKey: @(height)
+        }];
     NSDictionary *audioSettings = @{
       AVFormatIDKey : @(kAudioFormatMPEG4AAC),
       AVSampleRateKey : @48000,
@@ -375,14 +576,24 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
     self.sessionStartTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
     [self.writer startSessionAtSourceTime:self.sessionStartTime];
   }
-  if (self.writerInput.readyForMoreMediaData &&
-      ![self.writerInput appendSampleBuffer:sampleBuffer]) {
-    NSError *writerError = self.writer.error;
-    RosetteLogVideoCaptureError(@"video-frame-append", writerError);
-    NSString *message = writerError.localizedDescription ?: @"The movie writer stopped accepting frames.";
-    [self finishWithTitle:@"Video capture stopped" message:message];
-  } else if (self.writerInput.readyForMoreMediaData) {
-    self.appendedVideoFrames++;
+  if (self.writerInput.readyForMoreMediaData) {
+    NSDictionary *settings = self.writerInput.outputSettings;
+    size_t width = [settings[AVVideoWidthKey] unsignedLongValue];
+    size_t height = [settings[AVVideoHeightKey] unsignedLongValue];
+    CVPixelBufferRef cropped = RosetteCaptureContentBuffer(CMSampleBufferGetImageBuffer(sampleBuffer),
+                                                           self.contentFraction, width, height);
+    if (!cropped) {
+      [self finishWithTitle:@"Video capture stopped" message:@"The captured window size changed or its pixels were unavailable."];
+      return;
+    }
+    BOOL appended = [self.videoAdaptor appendPixelBuffer:cropped
+                                    withPresentationTime:CMSampleBufferGetPresentationTimeStamp(sampleBuffer)];
+    CVPixelBufferRelease(cropped);
+    if (!appended) {
+      RosetteLogVideoCaptureError(@"video-frame-append", self.writer.error);
+      [self finishWithTitle:@"Video capture stopped"
+                      message:self.writer.error.localizedDescription ?: @"The movie writer stopped accepting frames."];
+    } else self.appendedVideoFrames++;
   }
 }
 
@@ -397,16 +608,63 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
 }
 
 - (void)stop {
+  if (self.captureTask) {
+    if (self.stopping) return;
+    self.stopping = YES;
+    [@"stop" writeToFile:self.captureControlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return;
+  }
   [self finishWithTitle:nil message:nil];
 }
 
 - (void)finishWithTitle:(NSString *)title message:(NSString *)message {
-  if (self.stopping) return;
+  // Serialize lifecycle transitions on the main queue, including failures
+  // reported by the sample queue.
+  if (![NSThread isMainThread]) {
+    RosetteCaptureOnMain(^{ [self finishWithTitle:title message:message]; });
+    return;
+  }
+  if (self.stopping || self.finished) return;
   self.stopping = YES;
+  if (self.presentRecording) {
+    @synchronized ([RosetteWindowVideoCapture class]) {
+      if (g_present_recording == self) {
+        atomic_store_explicit(&g_present_recording_active, false, memory_order_release);
+        g_present_recording = nil;
+      }
+    }
+  }
   __weak RosetteWindowVideoCapture *weakSelf = self;
+  // A stalled asset writer must not permanently disable the toolbar.
+  RosetteCaptureAfterMain(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), ^{
+    RosetteWindowVideoCapture *capture = weakSelf;
+    if (!capture || !capture.stopping || capture.finished) return;
+    capture.finished = YES;
+    capture.started = NO;
+    capture.stopping = NO;
+    capture.finishedSuccessfully = NO;
+    SCStream *stream = capture.stream;
+    if (stream) [stream stopCaptureWithCompletionHandler:^(NSError *error) { (void)error; }];
+    dispatch_async(capture.sampleQueue, ^{
+      [capture.writer cancelWriting];
+      if (capture.temporaryURL) [[NSFileManager defaultManager] removeItemAtURL:capture.temporaryURL error:nil];
+      capture.writer = nil;
+      capture.writerInput = nil;
+      capture.videoAdaptor = nil;
+      capture.audioWriterInput = nil;
+      capture.stream = nil;
+    });
+    RosetteToolbarShowAlert(capture.window, @"Video capture timed out",
+                            @"The capture service or movie writer did not finish. You can start a new recording.");
+    if (capture.didFinish) capture.didFinish();
+  });
   void (^finishAfterStoppingStream)(NSError *) = ^(NSError *stopError) {
     RosetteWindowVideoCapture *strongSelf = weakSelf;
     if (!strongSelf) return;
+    @synchronized (strongSelf) {
+      if (strongSelf.stopCompletionClaimed) return;
+      strongSelf.stopCompletionClaimed = YES;
+    }
     dispatch_async(strongSelf.sampleQueue, ^{
       AVAssetWriter *writer = strongSelf.writer;
       AVAssetWriterInput *input = strongSelf.writerInput;
@@ -429,7 +687,9 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
           RosetteLogVideoCaptureError(@"writer-not-writing", writer.error);
         }
         if (writer) [writer cancelWriting];
-        dispatch_async(dispatch_get_main_queue(), ^{
+        RosetteCaptureOnMain(^{
+          if (strongSelf.finished) return;
+          strongSelf.finished = YES;
           strongSelf.finishedSuccessfully = NO;
           if (strongSelf.temporaryURL) {
             [[NSFileManager defaultManager] removeItemAtURL:strongSelf.temporaryURL error:nil];
@@ -444,6 +704,7 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
           strongSelf.stream = nil;
           strongSelf.writer = nil;
           strongSelf.writerInput = nil;
+          strongSelf.videoAdaptor = nil;
           strongSelf.audioWriterInput = nil;
           strongSelf.started = NO;
           strongSelf.stopping = NO;
@@ -454,7 +715,9 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
       if (input) [input markAsFinished];
       if (audioInput) [audioInput markAsFinished];
       [writer finishWritingWithCompletionHandler:^{
-        dispatch_async(dispatch_get_main_queue(), ^{
+        RosetteCaptureOnMain(^{
+          if (strongSelf.finished) return;
+          strongSelf.finished = YES;
           strongSelf.finishedSuccessfully = !title && !stopError &&
               writer.status == AVAssetWriterStatusCompleted;
           fprintf(stderr,
@@ -466,6 +729,7 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
           strongSelf.stream = nil;
           strongSelf.writer = nil;
           strongSelf.writerInput = nil;
+          strongSelf.videoAdaptor = nil;
           strongSelf.audioWriterInput = nil;
           strongSelf.started = NO;
           strongSelf.stopping = NO;
@@ -490,6 +754,14 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
   SCStream *stream = self.stream;
   if (stream) {
     [stream stopCaptureWithCompletionHandler:finishAfterStoppingStream];
+    // Stop completion is asynchronous. Recover the controls if the service
+    // never responds, while still finalizing any frames already written.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      NSError *timeout = [NSError errorWithDomain:@"RosetteCapture" code:1
+          userInfo:@{NSLocalizedDescriptionKey: @"Screen capture did not stop in time."}];
+      finishAfterStoppingStream(timeout);
+    });
   } else {
     finishAfterStoppingStream(nil);
   }
@@ -497,12 +769,16 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
 
 @end
 
-@interface RosetteNativeToolbarController : NSObject <NSToolbarDelegate>
+// Rosette's controls are menus in the macOS menu bar, not a window toolbar: a
+// toolbar stays over the picture in fullscreen, while the system hides the menu
+// bar there until the pointer reaches the top of the screen.
+@interface RosetteNativeMenuController : NSObject <NSMenuItemValidation>
 @property(nonatomic, weak) NSWindow *window;
-@property(nonatomic, strong) NSButton *fpsButton;
-@property(nonatomic, strong) NSSlider *brightnessSlider;
-@property(nonatomic, strong) NSToolbarItem *videoItem;
+@property(nonatomic, strong) NSMenuItem *frameItem;
+@property(nonatomic, assign) BOOL fpsVisible;
+@property(nonatomic, assign) NSInteger brightnessStep;
 @property(nonatomic, strong) RosetteWindowVideoCapture *videoCapture;
+@property(nonatomic, assign) BOOL captureTestScheduled;
 @property(nonatomic, assign) uint64_t gfxrGeneration;
 @property(nonatomic, assign) BOOL gfxrCapturePending;
 - (void)installOnWindow:(NSWindow *)window;
@@ -517,127 +793,106 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
 - (void)saveCompletedGfxrAtPath:(NSString *)sourcePath generation:(uint64_t)generation;
 @end
 
-@implementation RosetteNativeToolbarController
+@implementation RosetteNativeMenuController
 
 - (void)installOnWindow:(NSWindow *)window {
   if (!window) return;
   self.window = window;
-  NSToolbar *toolbar = window.toolbar;
-  if (!toolbar) {
-    toolbar = [[NSToolbar alloc] initWithIdentifier:@"org.rosette.game-window"];
-    toolbar.delegate = self;
-    toolbar.displayMode = NSToolbarDisplayModeIconAndLabel;
-    toolbar.allowsUserCustomization = NO;
-    toolbar.autosavesConfiguration = NO;
-    window.toolbar = toolbar;
-  } else {
-    toolbar.delegate = self;
+  // Explicit diagnostic mode exercises the same menu action without
+  // requiring synthetic input. Normal launches never start recording here.
+  const char *testSeconds = getenv("ROSETTE_CAPTURE_TEST_SECONDS");
+  if (testSeconds && !self.captureTestScheduled) {
+    int seconds = atoi(testSeconds);
+    if (seconds >= 2 && seconds <= 60) {
+      self.captureTestScheduled = YES;
+      __weak RosetteNativeMenuController *weakSelf = self;
+      RosetteCaptureAfterMain(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), ^{
+        RosetteNativeMenuController *controller = weakSelf;
+        if (!controller || controller.videoCapture) return;
+        fprintf(stderr, "macho-processor: screen capture test start\n");
+        [controller toggleVideoCapture:nil];
+        RosetteCaptureAfterMain(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), ^{
+          RosetteNativeMenuController *active = weakSelf;
+          if (active.videoCapture && !active.videoCapture.stopping) [active.videoCapture stop];
+        });
+      });
+    }
   }
-  toolbar.visible = YES;
 }
 
-- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
-  (void)toolbar;
-  return @[kScreenshotItem, kVideoItem, kGfxrItem, NSToolbarSpaceItemIdentifier,
-           kFPSItem, kBrightnessItem, NSToolbarFlexibleSpaceItemIdentifier];
-}
-
-- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
-  (void)toolbar;
-  return @[kScreenshotItem, kVideoItem, kGfxrItem, NSToolbarSpaceItemIdentifier,
-           kFPSItem, kBrightnessItem];
-}
-
-- (NSToolbarItem *)buttonItem:(NSToolbarItemIdentifier)identifier
-                         label:(NSString *)label
-                          icon:(NSString *)icon
-                        action:(SEL)action
-                       tooltip:(NSString *)tooltip {
-  NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
-  item.label = label;
-  item.paletteLabel = label;
-  item.toolTip = tooltip;
-  item.image = [NSImage imageWithSystemSymbolName:icon accessibilityDescription:label];
+- (NSMenuItem *)addItem:(NSString *)title
+                 action:(SEL)action
+                    key:(NSString *)key
+                     to:(NSMenu *)menu {
+  NSMenuItem *item = [menu addItemWithTitle:title action:action keyEquivalent:key];
   item.target = self;
-  item.action = action;
   return item;
 }
 
-- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar
-     itemForItemIdentifier:(NSToolbarItemIdentifier)identifier
- willBeInsertedIntoToolbar:(BOOL)flag {
-  (void)toolbar;
-  (void)flag;
-  if ([identifier isEqualToString:kScreenshotItem]) {
-    return [self buttonItem:identifier label:@"Screenshot" icon:@"camera"
-                     action:@selector(captureScreenshot:)
-                    tooltip:@"Save a screenshot of the Rosette game window"];
+- (NSMenu *)submenu:(NSString *)title of:(NSMenu *)bar {
+  NSMenuItem *holder = [bar addItemWithTitle:title action:nil keyEquivalent:@""];
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+  holder.submenu = menu;
+  return menu;
+}
+
+- (NSMenu *)buildMenuBar {
+  NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
+
+  NSMenu *app = [self submenu:@"Rosette" of:bar];
+  [app addItemWithTitle:@"Hide Rosette" action:@selector(hide:) keyEquivalent:@"h"];
+  NSMenuItem *others = [app addItemWithTitle:@"Hide Others"
+                                      action:@selector(hideOtherApplications:)
+                               keyEquivalent:@"h"];
+  others.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+  [app addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+  [app addItem:[NSMenuItem separatorItem]];
+  [self addItem:@"Quit Rosette" action:@selector(quit:) key:@"q" to:app];
+
+  NSMenu *capture = [self submenu:@"Capture" of:bar];
+  [self addItem:@"Take Screenshot…" action:@selector(captureScreenshot:) key:@"s" to:capture];
+  [self addItem:@"Record Video" action:@selector(toggleVideoCapture:) key:@"r" to:capture];
+  [self addItem:@"Capture GFXR Frame…" action:@selector(saveGfxrCapture:) key:@"" to:capture];
+
+  NSMenu *view = [self submenu:@"View" of:bar];
+  [self addItem:@"Show FPS Counter" action:@selector(toggleFPS:) key:@"f" to:view];
+  [view addItem:[NSMenuItem separatorItem]];
+  [self addItem:@"Increase Brightness" action:@selector(increaseBrightness:) key:@"+" to:view];
+  // The plus sign needs Shift on many keyboards. Accept the key without it.
+  NSMenuItem *plain = [self addItem:@"Increase Brightness"
+                             action:@selector(increaseBrightness:) key:@"=" to:view];
+  plain.hidden = YES;
+  plain.allowsKeyEquivalentWhenHidden = YES;
+  [self addItem:@"Decrease Brightness" action:@selector(decreaseBrightness:) key:@"-" to:view];
+  [view addItem:[NSMenuItem separatorItem]];
+  // Information only: without an action the system draws it as plain text.
+  self.frameItem = [view addItemWithTitle:@"No frame yet" action:nil keyEquivalent:@""];
+  [view addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *full = [view addItemWithTitle:@"Enter Full Screen"
+                                     action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+  full.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+
+  NSMenu *windows = [self submenu:@"Window" of:bar];
+  [windows addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+  return bar;
+}
+
+// Every control always works. What an item says is read from the current state
+// each time its menu opens, so nothing has to be kept in step with it.
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+  if (item.action == @selector(toggleFPS:)) {
+    item.state = self.fpsVisible ? NSControlStateValueOn : NSControlStateValueOff;
+  } else if (item.action == @selector(toggleVideoCapture:)) {
+    item.title = self.videoCapture ? @"Stop Recording" : @"Record Video";
   }
-  if ([identifier isEqualToString:kVideoItem]) {
-    NSToolbarItem *item = [self buttonItem:identifier label:@"Record Video"
-                                      icon:@"record.circle"
-                                    action:@selector(toggleVideoCapture:)
-                                   tooltip:@"Record or stop recording this game window"];
-    self.videoItem = item;
-    return item;
-  }
-  if ([identifier isEqualToString:kGfxrItem]) {
-    return [self buttonItem:identifier label:@"Capture GFXR" icon:@"record.circle"
-                     action:@selector(saveGfxrCapture:)
-                    tooltip:@"Capture one Vulkan frame, then choose where to save the dump"];
-  }
-  if ([identifier isEqualToString:kFPSItem]) {
-    NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
-    item.label = @"FPS";
-    item.paletteLabel = @"FPS counter";
-    item.toolTip = @"Show or hide the native present-rate counter";
-    NSButton *button = [NSButton checkboxWithTitle:@"FPS" target:self
-                                            action:@selector(toggleFPS:)];
-    button.state = NSControlStateValueOn;
-    [button setButtonType:NSButtonTypeSwitch];
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    [button.widthAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
-    item.view = button;
-    // Custom NSToolbar views need an explicit host size so AppKit's toolbar
-    // item layout does not infer a conflicting width from the checkbox's
-    // intrinsic size while laying out the key-view loop.
-    item.minSize = NSMakeSize(64.0, 28.0);
-    item.maxSize = item.minSize;
-    self.fpsButton = button;
-    return item;
-  }
-  if ([identifier isEqualToString:kBrightnessItem]) {
-    NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:identifier];
-    item.label = @"Brightness";
-    item.paletteLabel = @"Post brightness";
-    item.toolTip = @"Apply a display-space brightness lift over the game image";
-    NSTextField *label = [NSTextField labelWithString:@"Brightness"];
-    NSSlider *slider = [NSSlider sliderWithValue:0.0 minValue:0.0 maxValue:0.35
-                                          target:self action:@selector(changeBrightness:)];
-    slider.numberOfTickMarks = 0;
-    slider.continuous = YES;
-    [slider.widthAnchor constraintEqualToConstant:112.0].active = YES;
-    // The label, 112pt slider and 7pt spacing need more than 185pt at the
-    // system toolbar font size. Keep the explicit Auto Layout width and the
-    // NSToolbar item's admitted size in agreement to avoid an unsatisfiable
-    // constraint exception when a window first shows its toolbar.
-    const CGFloat brightnessItemWidth = 210.0;
-    NSStackView *stack = [[NSStackView alloc] initWithFrame:NSMakeRect(
-        0, 0, brightnessItemWidth, 28)];
-    [stack addArrangedSubview:label];
-    [stack addArrangedSubview:slider];
-    stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    stack.alignment = NSLayoutAttributeCenterY;
-    stack.spacing = 7.0;
-    [stack.widthAnchor constraintEqualToConstant:brightnessItemWidth].active = YES;
-    [stack.heightAnchor constraintEqualToConstant:28.0].active = YES;
-    item.view = stack;
-    item.minSize = NSMakeSize(brightnessItemWidth, 28.0);
-    item.maxSize = item.minSize;
-    self.brightnessSlider = slider;
-    return item;
-  }
-  return nil;
+  return YES;
+}
+
+// The same way out as the window's close button, which the game's shutdown
+// follows.
+- (void)quit:(id)sender {
+  if (self.window) [self.window performClose:sender];
+  else [NSApp terminate:sender];
 }
 
 - (void)captureScreenshot:(id)sender {
@@ -670,13 +925,29 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
   }];
 }
 
-- (void)toggleFPS:(NSButton *)sender {
-  const BOOL enabled = sender.state == NSControlStateValueOn;
-  (void)rosette_macho_native_window_set_fps_visible(enabled ? 1 : 0);
+- (void)toggleFPS:(id)sender {
+  (void)sender;
+  self.fpsVisible = !self.fpsVisible;
+  (void)rosette_macho_native_window_set_fps_visible(self.fpsVisible ? 1 : 0);
 }
 
-- (void)changeBrightness:(NSSlider *)sender {
-  (void)rosette_macho_native_window_set_post_brightness((float)sender.doubleValue);
+- (void)moveBrightnessBy:(NSInteger)steps {
+  const NSInteger wanted =
+      MIN(MAX(self.brightnessStep + steps, 0), kRosetteBrightnessSteps);
+  if (wanted == self.brightnessStep) return;
+  self.brightnessStep = wanted;
+  (void)rosette_macho_native_window_set_post_brightness(
+      (float)(kRosetteBrightnessLift * (double)wanted / (double)kRosetteBrightnessSteps));
+}
+
+- (void)increaseBrightness:(id)sender {
+  (void)sender;
+  [self moveBrightnessBy:1];
+}
+
+- (void)decreaseBrightness:(id)sender {
+  (void)sender;
+  [self moveBrightnessBy:-1];
 }
 
 - (void)toggleVideoCapture:(id)sender {
@@ -687,11 +958,6 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
                               @"Wait for the movie file to finish writing.");
       return;
     }
-    if (!self.videoCapture.started) {
-      RosetteToolbarShowAlert(self.window, @"Video capture is starting",
-                              @"Wait for ScreenCaptureKit to start, then press Stop Video.");
-      return;
-    }
     [self.videoCapture stop];
     return;
   }
@@ -699,20 +965,19 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
   if (!window) return;
   RosetteWindowVideoCapture *capture = [[RosetteWindowVideoCapture alloc] init];
   self.videoCapture = capture;
-  __weak RosetteNativeToolbarController *weakController = self;
+  __weak RosetteNativeMenuController *weakController = self;
   __weak RosetteWindowVideoCapture *weakCapture = capture;
   capture.didFinish = ^{
-    RosetteNativeToolbarController *strongController = weakController;
+    RosetteNativeMenuController *strongController = weakController;
     RosetteWindowVideoCapture *strongCapture = weakCapture;
     if (!strongController || !strongCapture || strongController.videoCapture != strongCapture) return;
     strongController.videoCapture = nil;
-    if (strongController.videoItem) {
-      strongController.videoItem.label = @"Record Video";
-      strongController.videoItem.paletteLabel = @"Record Video";
-      strongController.videoItem.image = [NSImage imageWithSystemSymbolName:@"record.circle"
-                                                 accessibilityDescription:@"Record Video"];
-    }
     if (!strongCapture.finishedSuccessfully || !strongCapture.temporaryURL) return;
+    if (getenv("ROSETTE_CAPTURE_TEST_SECONDS")) {
+      fprintf(stderr, "macho-processor: screen capture test movie=%s\n",
+              strongCapture.temporaryURL.fileSystemRepresentation);
+      return;
+    }
 
     NSWindow *captureWindow = strongController.window;
     NSURL *temporaryURL = strongCapture.temporaryURL;
@@ -759,13 +1024,14 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
                               [destinationURL.path stringByAbbreviatingWithTildeInPath]);
     }];
   };
-  if (self.videoItem) {
-    self.videoItem.label = @"Stop Video";
-    self.videoItem.paletteLabel = @"Stop video recording";
-    self.videoItem.image = [NSImage imageWithSystemSymbolName:@"stop.circle.fill"
-                                     accessibilityDescription:@"Stop video"];
+  const char *source = getenv("ROSETTE_VIDEO_CAPTURE_SOURCE");
+  if (source && strcmp(source, "vulkan") == 0) {
+    [capture startPresentForWindow:window];
+  } else if (RosetteScreenRecordingAllowed(window)) {
+    [capture startForWindow:window];
+  } else {
+    if (capture.didFinish) capture.didFinish();
   }
-  [capture startForWindow:window];
 }
 
 - (void)saveGfxrCapture:(id)sender {
@@ -886,12 +1152,18 @@ static CGImageRef RosetteCreateWindowContentImage(NSWindow *window) {
 
 @end
 
-static RosetteNativeToolbarController *g_toolbar_controller;
+static RosetteNativeMenuController *g_menu_controller;
 
-void rosette_macho_native_toolbar_install(NSWindow *window) {
-  if (!window) return;
-  if (!g_toolbar_controller) {
-    g_toolbar_controller = [[RosetteNativeToolbarController alloc] init];
+void rosette_macho_native_menu_install(NSWindow *window) {
+  if (!g_menu_controller) {
+    g_menu_controller = [[RosetteNativeMenuController alloc] init];
+    NSWindow.allowsAutomaticWindowTabbing = NO;
+    NSApp.mainMenu = [g_menu_controller buildMenuBar];
   }
-  [g_toolbar_controller installOnWindow:window];
+  [g_menu_controller installOnWindow:window];
+}
+
+void rosette_macho_native_menu_set_frame(uint64_t frame) {
+  g_menu_controller.frameItem.title =
+      [NSString stringWithFormat:@"Frame %llu", (unsigned long long)frame];
 }
