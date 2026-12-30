@@ -847,7 +847,7 @@ static CVPixelBufferRef RosetteCaptureContentBuffer(CVPixelBufferRef source, CGR
   others.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
   [app addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
   [app addItem:[NSMenuItem separatorItem]];
-  [self addItem:@"Quit Rosette" action:@selector(quit:) key:@"q" to:app];
+  [self addItem:@"Quit Game" action:@selector(quit:) key:@"q" to:app];
 
   NSMenu *capture = [self submenu:@"Capture" of:bar];
   [self addItem:@"Take Screenshot…" action:@selector(captureScreenshot:) key:@"s" to:capture];
@@ -888,10 +888,11 @@ static CVPixelBufferRef RosetteCaptureContentBuffer(CVPixelBufferRef source, CGR
   return YES;
 }
 
-// The same way out as the window's close button, which the game's shutdown
-// follows.
+// The same way out as the window's close button (native_window_quit.h), which
+// refuses to be pressed in full screen. A 32-bit program ends by itself once
+// its window is closed.
 - (void)quit:(id)sender {
-  if (self.window) [self.window performClose:sender];
+  if (self.window && !rosette_macho_native_quit_ends_run()) [self.window performClose:sender];
   else [NSApp terminate:sender];
 }
 
